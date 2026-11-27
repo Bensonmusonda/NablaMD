@@ -1,0 +1,236 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidWorkspace(data, userId, workspaceId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'sourceType', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'sourceType', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == workspaceId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.sourceType is string && data.sourceType in ['cloud', 'local-import']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFolder(data, userId, folderId) {
+      return data.keys().hasAll(['id', 'ownerId', 'workspaceId', 'parentFolderId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'workspaceId', 'parentFolderId', 'name', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == folderId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.workspaceId is string && isValidId(data.workspaceId)
+        && data.parentFolderId is string && (data.parentFolderId == '' || isValidId(data.parentFolderId))
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data, userId, docId) {
+      return data.keys().hasAll(['id', 'ownerId', 'workspaceId', 'folderId', 'title', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'workspaceId', 'folderId', 'title', 'content', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == docId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.workspaceId is string && isValidId(data.workspaceId)
+        && data.folderId is string && (data.folderId == '' || isValidId(data.folderId))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.content is string && data.content.size() <= 250000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlugin(data, userId, pluginId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'description', 'scope', 'pattern', 'flags',
+          'templateType', 'accentColor', 'labelPrefix', 'enabled', 'isBuiltIn',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'description', 'scope', 'pattern', 'flags',
+          'templateType', 'accentColor', 'labelPrefix', 'enabled', 'isBuiltIn',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == pluginId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.description is string && data.description.size() <= 200
+        && data.scope is string && data.scope in ['inline', 'block']
+        && data.pattern is string && data.pattern.size() >= 1 && data.pattern.size() <= 300
+        && data.flags is string && data.flags.size() <= 10
+        && data.templateType is string && data.templateType in ['callout', 'highlight', 'badge', 'wikilink', 'math', 'underline', 'quote-card']
+        && data.accentColor is string && data.accentColor in ['blue', 'emerald', 'amber', 'rose', 'violet', 'slate']
+        && data.labelPrefix is string && data.labelPrefix.size() <= 40
+        && data.enabled is bool
+        && data.isBuiltIn is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.keys().hasAll(['ownerId', 'theme', 'proseFont', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'theme', 'proseFont', 'accentPalette', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.theme is string && data.theme in ['light', 'dark', 'sepia', 'system']
+        && data.proseFont is string && data.proseFont in ['roboto', 'serif', 'sans']
+        && (!('accentPalette' in data) || (data.accentPalette is string && data.accentPalette in ['cobalt', 'pastel', 'vibrant', 'botanical', 'amber']))
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId}/workspaces/{workspaceId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(workspaceId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming(), userId, workspaceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming(), userId, workspaceId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().sourceType == existing().sourceType
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(workspaceId);
+    }
+
+    match /users/{userId}/folders/{folderId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(folderId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(folderId)
+        && isValidFolder(incoming(), userId, folderId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(userId)/workspaces/$(incoming().workspaceId))
+        && (
+          incoming().parentFolderId == ''
+          || existsAfter(/databases/$(database)/documents/users/$(userId)/folders/$(incoming().parentFolderId))
+        );
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(folderId)
+        && isValidFolder(incoming(), userId, folderId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().parentFolderId == ''
+          || exists(/databases/$(database)/documents/users/$(userId)/folders/$(incoming().parentFolderId))
+        )
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['parentFolderId', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'parentFolderId', 'updatedAt'])
+        );
+      allow delete: if isVerifiedOwner(userId) && isValidId(folderId);
+    }
+
+    match /users/{userId}/documents/{docId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(docId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(docId)
+        && isValidDocument(incoming(), userId, docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(userId)/workspaces/$(incoming().workspaceId))
+        && (
+          incoming().folderId == ''
+          || existsAfter(/databases/$(database)/documents/users/$(userId)/folders/$(incoming().folderId))
+        );
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(docId)
+        && isValidDocument(incoming(), userId, docId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().folderId == ''
+          || exists(/databases/$(database)/documents/users/$(userId)/folders/$(incoming().folderId))
+        )
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'updatedAt'])
+        );
+      allow delete: if isVerifiedOwner(userId) && isValidId(docId);
+    }
+
+    match /users/{userId}/plugins/{pluginId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(pluginId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(pluginId)
+        && isValidPlugin(incoming(), userId, pluginId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(pluginId)
+        && isValidPlugin(incoming(), userId, pluginId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().isBuiltIn == existing().isBuiltIn
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'scope', 'pattern', 'flags',
+            'templateType', 'accentColor', 'labelPrefix', 'enabled', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedOwner(userId) && isValidId(pluginId);
+    }
+
+    match /users/{userId}/preferences/{prefId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(prefId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(prefId)
+        && isValidPreferences(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(prefId)
+        && isValidPreferences(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'proseFont', 'accentPalette', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(prefId);
+    }
+  }
+}

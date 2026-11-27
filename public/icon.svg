@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <style>
+    .nabla-mark { fill: #0A0A0A; }
+    @media (prefers-color-scheme: dark) {
+      .nabla-mark { fill: #FFFFFF; }
+    }
+  </style>
+  <path
+    class="nabla-mark"
+    fill-rule="evenodd"
+    clip-rule="evenodd"
+    d="M101 94H411L256 430L101 94ZM174.67 120L272.52 332.12L370.37 120H174.67Z"
+  />
+</svg>

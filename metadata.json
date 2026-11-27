@@ -1,0 +1,6 @@
+{
+  "name": "Folio",
+  "description": "Minimalist mobile-first markdown editor with real-time inline rendering, cloud-synced project directories, and extensible syntax plugins.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

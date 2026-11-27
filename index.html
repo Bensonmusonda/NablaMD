@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>NablaMD — STEM & Technical Markdown Workspace</title>
+    <meta name="description" content="Fast, mobile-first Markdown and KaTeX workspace with real-time inline rendering, cloud-synced project directories, AI assistance, and extensible syntax plugins." />
+    <meta property="og:title" content="NablaMD — STEM & Technical Markdown Workspace" />
+    <meta property="og:description" content="Fast, mobile-first Markdown and KaTeX workspace with real-time inline rendering, cloud-synced project directories, AI assistance, and extensible syntax plugins." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#FAFAFA" />
+    <script>
+      (function () {
+        try {
+          var theme = localStorage.getItem('folio_theme');
+          var accent = localStorage.getItem('folio_accent_palette');
+          if (!theme || !accent) {
+            var raw = localStorage.getItem('folio_local_state_v1');
+            if (raw) {
+              var parsed = JSON.parse(raw);
+              if (!theme && parsed && parsed.theme) theme = parsed.theme;
+              if (!accent && parsed && parsed.accentPalette) accent = parsed.accentPalette;
+            }
+          }
+          if (!theme) theme = 'system';
+          var sysDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = theme === 'dark' || (theme === 'system' && sysDark);
+          var isSepia = theme === 'sepia';
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.classList.toggle('sepia', isSepia);
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          if (accent) root.setAttribute('data-accent', accent);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', isDark ? '#0E0F12' : isSepia ? '#F5EFE2' : '#FAFAFA');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="NablaMD" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,400;0,500;1,400&family=Lora:ital,wght@0,400;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:ital,wght@0,400;0,500;0,700;1,400&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#FAFAFA] text-[#171717] sepia:bg-[#F5EFE2] sepia:text-[#2C2218] dark:bg-[#0E0F12] dark:text-[#EDEDEC] antialiased selection:bg-[var(--folio-accent-soft)] selection:text-[var(--folio-accent-fg)]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

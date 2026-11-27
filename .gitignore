@@ -1,0 +1,17 @@
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+.aistudio/
+.DS_Store
+*.log
+*.local
+.env*
+!.env.example
+*.pem
+*.key
+*service-account*.json
+*credentials*.json
+INTERNAL_ROADMAP.md
+public/assets/aistudio/

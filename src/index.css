@@ -1,0 +1,284 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant sepia (&:where(.sepia, .sepia *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-editor: "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Lora", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  color-scheme: light;
+  background-color: #fafafa;
+  --folio-accent: #2563eb;
+  --folio-accent-hover: #1d4ed8;
+  --folio-accent-soft: rgba(37, 99, 235, 0.1);
+  --folio-accent-fg: #1d4ed8;
+}
+
+.dark {
+  color-scheme: dark;
+  background-color: #0e0f12;
+  --folio-accent: #3b82f6;
+  --folio-accent-hover: #60a5fa;
+  --folio-accent-soft: rgba(59, 130, 246, 0.16);
+  --folio-accent-fg: #93c5fd;
+}
+
+.sepia {
+  color-scheme: light;
+  background-color: #f5efe2;
+  --folio-accent: #1d4ed8;
+  --folio-accent-hover: #1e40af;
+  --folio-accent-soft: rgba(29, 78, 216, 0.1);
+  --folio-accent-fg: #1e40af;
+}
+
+:root[data-accent="pastel"] {
+  --folio-accent: #6b82b8;
+  --folio-accent-hover: #586fa6;
+  --folio-accent-soft: rgba(107, 130, 184, 0.14);
+  --folio-accent-fg: #4c6294;
+}
+
+.dark[data-accent="pastel"] {
+  --folio-accent: #9bb0e6;
+  --folio-accent-hover: #b4c5f0;
+  --folio-accent-soft: rgba(155, 176, 230, 0.16);
+  --folio-accent-fg: #c7d4f7;
+}
+
+.sepia[data-accent="pastel"] {
+  --folio-accent: #6b7ba8;
+  --folio-accent-hover: #586894;
+  --folio-accent-soft: rgba(107, 123, 168, 0.14);
+  --folio-accent-fg: #4b5a84;
+}
+
+:root[data-accent="vibrant"] {
+  --folio-accent: #e11d48;
+  --folio-accent-hover: #be123c;
+  --folio-accent-soft: rgba(225, 29, 72, 0.11);
+  --folio-accent-fg: #be123c;
+}
+
+.dark[data-accent="vibrant"] {
+  --folio-accent: #fb7185;
+  --folio-accent-hover: #fda4af;
+  --folio-accent-soft: rgba(251, 113, 133, 0.16);
+  --folio-accent-fg: #fda4af;
+}
+
+.sepia[data-accent="vibrant"] {
+  --folio-accent: #c81e46;
+  --folio-accent-hover: #9f1239;
+  --folio-accent-soft: rgba(200, 30, 70, 0.11);
+  --folio-accent-fg: #9f1239;
+}
+
+:root[data-accent="botanical"] {
+  --folio-accent: #0f766e;
+  --folio-accent-hover: #115e59;
+  --folio-accent-soft: rgba(15, 118, 110, 0.11);
+  --folio-accent-fg: #0f766e;
+}
+
+.dark[data-accent="botanical"] {
+  --folio-accent: #2dd4bf;
+  --folio-accent-hover: #5eead4;
+  --folio-accent-soft: rgba(45, 212, 191, 0.15);
+  --folio-accent-fg: #5eead4;
+}
+
+.sepia[data-accent="botanical"] {
+  --folio-accent: #16655c;
+  --folio-accent-hover: #11524b;
+  --folio-accent-soft: rgba(22, 101, 92, 0.12);
+  --folio-accent-fg: #11524b;
+}
+
+:root[data-accent="amber"] {
+  --folio-accent: #b45309;
+  --folio-accent-hover: #92400e;
+  --folio-accent-soft: rgba(180, 83, 9, 0.12);
+  --folio-accent-fg: #92400e;
+}
+
+.dark[data-accent="amber"] {
+  --folio-accent: #f59e0b;
+  --folio-accent-hover: #fbbf24;
+  --folio-accent-soft: rgba(245, 158, 11, 0.16);
+  --folio-accent-fg: #fcd34d;
+}
+
+.sepia[data-accent="amber"] {
+  --folio-accent: #9a4a0c;
+  --folio-accent-hover: #7c3a08;
+  --folio-accent-soft: rgba(154, 74, 12, 0.13);
+  --folio-accent-fg: #7c3a08;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .dark body {
+    letter-spacing: 0.01em;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: rgba(115, 115, 115, 0.32) transparent;
+    }
+
+    .dark * {
+      scrollbar-color: rgba(161, 161, 170, 0.25) transparent;
+    }
+
+    .sepia * {
+      scrollbar-color: rgba(110, 93, 75, 0.34) transparent;
+    }
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-track-piece,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-button,
+  *::-webkit-scrollbar-button:single-button,
+  *::-webkit-scrollbar-button:double-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: rgba(115, 115, 115, 0.32);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(115, 115, 115, 0.52);
+  }
+
+  .dark *::-webkit-scrollbar-thumb {
+    background-color: rgba(161, 161, 170, 0.25);
+  }
+
+  .dark *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(161, 161, 170, 0.45);
+  }
+
+  .sepia *::-webkit-scrollbar-thumb {
+    background-color: rgba(110, 93, 75, 0.34);
+  }
+
+  .sepia *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(110, 93, 75, 0.54);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+:root {
+  --ML__static-fonts: true;
+}
+
+math-field.nabla-math-field {
+  display: inline-block;
+  width: auto;
+  min-width: min(100%, 200px);
+  max-width: 100%;
+  padding: 6px 10px;
+  font-size: 1.3rem;
+  line-height: 1.4;
+  text-align: center;
+  color: #171717;
+  background: transparent;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  user-select: text;
+  -webkit-user-select: text;
+  pointer-events: auto;
+  cursor: text;
+  --caret-color: var(--folio-accent);
+  --selection-background-color: rgba(37, 99, 235, 0.22);
+  --selection-color: inherit;
+  --contains-highlight-background-color: rgba(37, 99, 235, 0.1);
+  --primary: var(--folio-accent);
+  --placeholder-color: var(--folio-accent);
+  --placeholder-opacity: 0.78;
+  --smart-fence-opacity: 0.5;
+  --keyboard-zindex: 60;
+}
+
+.sepia math-field.nabla-math-field {
+  color: #2c2218;
+  --selection-background-color: rgba(29, 78, 216, 0.2);
+  --contains-highlight-background-color: rgba(29, 78, 216, 0.1);
+}
+
+.dark math-field.nabla-math-field {
+  color: #ededec;
+  --selection-background-color: rgba(59, 130, 246, 0.34);
+  --contains-highlight-background-color: rgba(59, 130, 246, 0.16);
+}
+
+math-field.nabla-math-field:focus-within {
+  outline: none;
+}
+
+math-field.nabla-math-field::part(container) {
+  padding: 2px 4px;
+  pointer-events: auto !important;
+  justify-content: safe center;
+}
+
+math-field.nabla-math-field::part(content) {
+  padding: 2px 0;
+  width: auto;
+  justify-content: safe center;
+}
+
+math-field.nabla-math-field::part(virtual-keyboard-toggle),
+math-field.nabla-math-field::part(menu-toggle) {
+  display: none !important;
+}
+
