@@ -61,6 +61,7 @@ function getInlineLineProps(
     onCaretOffsetChange: ctx.handleCaretOffsetChange,
     onCommitInlineText: ctx.handleCommitInlineText,
     onConvertToMathBlock: ctx.convertLineToMathBlock,
+    onOpenInlineMath: ctx.onOpenInlineMath,
     onKeyDownBlock: ctx.handleKeyDownBlock,
     onWikiLinkClick: ctx.onWikiLinkClick,
     registerElement: ctx.registerElement,
@@ -222,6 +223,7 @@ const renderMathBlock: BlockRenderer = (block, _idx, ctx) => (
       ctx.replaceLines(block.startLine, block.endLine, '');
       ctx.focusBlockAt(block.startLine, 0);
     }}
+    onConvertToInline={() => ctx.onConvertMathBlockToInline(block)}
     onDuplicateBlock={() => ctx.duplicateBlock(block)}
     onDeleteBlock={() => ctx.deleteBlock(block)}
     onSelectAll={ctx.selectAll}

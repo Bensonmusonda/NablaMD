@@ -211,7 +211,7 @@ function getCollapsedTokenDisplayClass(token: InlineToken): string {
       case 'highlight':
         return `px-1 py-0.5 rounded-sm font-normal ${styles.highlightBg}`;
       case 'math':
-        return 'px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]';
+        return 'nabla-inline-math px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]';
       case 'underline':
         return `underline decoration-2 underline-offset-4 ${styles.accentText}`;
       case 'badge':

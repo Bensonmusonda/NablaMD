@@ -23,8 +23,17 @@ import {
   LatexCatalogItem,
   renderMathHtml,
 } from '../lib/mathRender';
+import {
+  changeMatrixEnvironment,
+  getTabularEnvironmentAtCursor,
+  MatrixEnvName,
+  mutateTabularEnvironment,
+  StructureCommand,
+  VisualStructureContext,
+} from '../lib/mathStructure';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { LatexPicker } from './LatexPicker';
+import { MathStructureBar } from './MathStructureBar';
 import type { VisualMathCommand, VisualMathFieldHandle } from './VisualMathField';
 
 const VisualMathField = lazy(() => import('./VisualMathField'));
@@ -71,6 +80,7 @@ interface MathBlockProps {
   onStopEditing: () => void;
   onUpdateMath: (content: string) => void;
   onUnwrapBlock: () => void;
+  onConvertToInline?: () => void;
   onDuplicateBlock?: () => void;
   onDeleteBlock?: () => void;
   onSelectAll: () => void;
@@ -85,6 +95,7 @@ export const MathBlock: React.FC<MathBlockProps> = ({
   onStopEditing,
   onUpdateMath,
   onUnwrapBlock,
+  onConvertToInline,
   onDuplicateBlock,
   onDeleteBlock,
   onSelectAll,
@@ -93,6 +104,8 @@ export const MathBlock: React.FC<MathBlockProps> = ({
   const [showPicker, setShowPicker] = useState(true);
   const [showSource, setShowSource] = useState(true);
   const [activeSurface, setActiveSurface] = useState<'visual' | 'source'>('visual');
+  const [sourceCursorOffset, setSourceCursorOffset] = useState<number | null>(null);
+  const [visualStructure, setVisualStructure] = useState<VisualStructureContext | null>(null);
   const [keypadOpen, setKeypadOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -111,6 +124,14 @@ export const MathBlock: React.FC<MathBlockProps> = ({
     () => (isEditing ? getLatexHints(block.content, true) : []),
     [block.content, isEditing]
   );
+
+  const activeStructure = useMemo<VisualStructureContext | null>(() => {
+    if (!isEditing) return null;
+    if (activeSurface === 'visual' || !showSource) {
+      return visualStructure;
+    }
+    return getTabularEnvironmentAtCursor(block.content, sourceCursorOffset);
+  }, [activeSurface, block.content, isEditing, showSource, sourceCursorOffset, visualStructure]);
 
   const setSurface = (surface: 'visual' | 'source') => {
     activeSurfaceRef.current = surface;
@@ -132,6 +153,7 @@ export const MathBlock: React.FC<MathBlockProps> = ({
     }
     if (!isEditing) {
       setKeypadOpen(false);
+      setVisualStructure(null);
     }
     wasEditingRef.current = isEditing;
   }, [isEditing]);
@@ -348,7 +370,58 @@ export const MathBlock: React.FC<MathBlockProps> = ({
         const pos = start + item.snippet.length;
         el.setSelectionRange(pos, pos);
       }
+      setSourceCursorOffset(el.selectionStart ?? null);
     });
+  };
+
+  const runStructureAction = (command: StructureCommand) => {
+    if (activeSurfaceRef.current === 'visual' || !showSource) {
+      visualFieldRef.current?.executeStructureCommand(command);
+      return;
+    }
+
+    const ta = textareaRef.current;
+    const cursor = ta ? (ta.selectionStart ?? sourceCursorOffset) : sourceCursorOffset;
+    if (cursor === null) return;
+    const mutated = mutateTabularEnvironment(block.content, command, cursor);
+    if (!mutated) return;
+
+    onUpdateMath(mutated.latex);
+
+    if (ta) {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(mutated.caretOffset, mutated.caretOffset);
+        setSourceCursorOffset(mutated.caretOffset);
+      });
+    }
+  };
+
+  const handleChangeMatrixStyle = (nextEnv: MatrixEnvName) => {
+    if (activeSurfaceRef.current === 'visual' || !showSource) {
+      visualFieldRef.current?.setEnvironment(nextEnv);
+      return;
+    }
+
+    const ta = textareaRef.current;
+    const cursor = ta ? (ta.selectionStart ?? sourceCursorOffset) : sourceCursorOffset;
+    if (cursor === null) return;
+    const mutated = changeMatrixEnvironment(block.content, nextEnv, cursor);
+    if (!mutated) return;
+
+    onUpdateMath(mutated.latex);
+
+    if (ta) {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(mutated.caretOffset, mutated.caretOffset);
+        setSourceCursorOffset(mutated.caretOffset);
+      });
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -471,7 +544,23 @@ export const MathBlock: React.FC<MathBlockProps> = ({
         onTouchCancel={longPress.onTouchCancel}
         className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-[#EAEAE6]/75 sepia:bg-[#E2D8C4] dark:bg-[#1B1E25] text-xs text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] select-none"
       >
-        <span className="font-mono">$$ LaTeX</span>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="font-mono shrink-0">$$ Block</span>
+          {onConvertToInline && (
+            <button
+              type="button"
+              title="Convert to inline $ formula"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onConvertToInline();
+              }}
+              className="px-1.5 py-0.5 rounded-md text-[11px] font-medium text-[#666666] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#171717] dark:hover:text-white hover:bg-black/5 sepia:hover:bg-[#D7CCB5] dark:hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+            >
+              Inline $
+            </button>
+          )}
+        </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -549,19 +638,21 @@ export const MathBlock: React.FC<MathBlockProps> = ({
               visualFieldRef.current?.focus();
             }
           }}
-          className="px-4 pt-3 pb-2 text-center overflow-x-auto min-h-[64px] flex items-center justify-center"
+          className="w-full px-4 pt-3 pb-2 overflow-x-auto min-h-[64px]"
         >
           <Suspense
             fallback={
               rendered.html ? (
                 <div
-                  className="text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]"
+                  className="katex-display-wrap text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]"
                   dangerouslySetInnerHTML={{ __html: rendered.html }}
                 />
               ) : (
-                <span className="text-xs text-[#A3A3A3] sepia:text-[#8A7560] dark:text-[#52525B]">
-                  Loading interactive math editor…
-                </span>
+                <div className="min-h-[54px] flex items-center justify-center">
+                  <span className="text-xs text-[#A3A3A3] sepia:text-[#8A7560] dark:text-[#52525B]">
+                    Loading interactive math editor…
+                  </span>
+                </div>
               )
             }
           >
@@ -573,10 +664,20 @@ export const MathBlock: React.FC<MathBlockProps> = ({
               onFocusField={() => setSurface('visual')}
               onCommitExit={onStopEditing}
               onVirtualKeyboardVisibilityChange={setKeypadOpen}
+              onStructureContextChange={setVisualStructure}
               placeholder="\text{Type or pick a symbol below…}"
             />
           </Suspense>
         </div>
+
+        {/* Contextual Matrix / Cases / Aligned Structure Controls (only when cursor is inside) */}
+        {activeStructure && (
+          <MathStructureBar
+            structure={activeStructure}
+            onRunCommand={runStructureAction}
+            onChangeMatrixStyle={handleChangeMatrixStyle}
+          />
+        )}
 
         {/* Direct Cursor & Touch Editing Strip */}
         <div
@@ -693,8 +794,17 @@ export const MathBlock: React.FC<MathBlockProps> = ({
             ref={textareaRef}
             rows={Math.max(2, block.content.split('\n').length)}
             value={block.content}
-            onFocus={() => setSurface('source')}
-            onChange={(e) => onUpdateMath(e.target.value)}
+            onFocus={(e) => {
+              setSurface('source');
+              setSourceCursorOffset(e.currentTarget.selectionStart ?? null);
+            }}
+            onChange={(e) => {
+              setSourceCursorOffset(e.currentTarget.selectionStart ?? null);
+              onUpdateMath(e.target.value);
+            }}
+            onClick={(e) => setSourceCursorOffset(e.currentTarget.selectionStart ?? null)}
+            onKeyUp={(e) => setSourceCursorOffset(e.currentTarget.selectionStart ?? null)}
+            onSelect={(e) => setSourceCursorOffset(e.currentTarget.selectionStart ?? null)}
             onKeyDown={handleKeyDown}
             placeholder="Type LaTeX (e.g. \frac{a}{b}) or pick an item below…"
             aria-label="LaTeX math block editor"

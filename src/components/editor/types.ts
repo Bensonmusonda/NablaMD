@@ -32,6 +32,7 @@ export interface LiveMarkdownEditorHandle {
   getSelectionSnapshot: () => EditorSelectionSnapshot | null;
   insertTable: () => void;
   insertMathBlock: () => void;
+  insertSmartMath: () => void;
   insertImage: () => void;
   insertProperties: () => void;
   focusEnd: () => void;
@@ -105,6 +106,7 @@ export interface RichInlineLineProps {
   onCaretOffsetChange: (line: number, rawOffset: number) => void;
   onCommitInlineText: (block: MarkdownBlock, nextText: string, isFullRawLine?: boolean) => void;
   onConvertToMathBlock?: (block: MarkdownBlock) => void;
+  onOpenInlineMath?: (line: number, tokenIdx: number) => void;
   onKeyDownBlock: (
     e: React.KeyboardEvent<HTMLDivElement>,
     block: MarkdownBlock,
@@ -150,6 +152,8 @@ export interface BlockRendererContext {
   handleCaretOffsetChange: (line: number, rawOffset: number) => void;
   handleCommitInlineText: (block: MarkdownBlock, nextText: string, isFullRawLine?: boolean) => void;
   convertLineToMathBlock: (block: MarkdownBlock) => void;
+  onOpenInlineMath: (line: number, tokenIdx: number) => void;
+  onConvertMathBlockToInline: (block: MarkdownBlock) => void;
   handleKeyDownBlock: (
     e: React.KeyboardEvent<HTMLDivElement>,
     block: MarkdownBlock,

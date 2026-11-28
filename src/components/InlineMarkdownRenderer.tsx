@@ -121,7 +121,7 @@ function renderPluginNode(
         return (
           <span
             key={key}
-            className="px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]"
+            className="nabla-inline-math px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]"
             dangerouslySetInnerHTML={{ __html: html }}
           />
         );

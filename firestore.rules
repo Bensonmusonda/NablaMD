@@ -103,6 +103,55 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAiChat(data, userId, chatId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'docId', 'docTitle',
+          'messageCount', 'lastPreview', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'docId', 'docTitle',
+          'messageCount', 'lastPreview', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == chatId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.docId is string && (data.docId == '' || isValidId(data.docId))
+        && data.docTitle is string && data.docTitle.size() <= 160
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 500
+        && data.lastPreview is string && data.lastPreview.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiChatMessage(data, userId, chatId, messageId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'chatId', 'role', 'text', 'actionLabel', 'preferredApply',
+          'appliedNotice', 'hasImage', 'rollbackDocId', 'rollbackBefore', 'rollbackLabel',
+          'rolledBack', 'seq', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'chatId', 'role', 'text', 'actionLabel', 'preferredApply',
+          'appliedNotice', 'hasImage', 'rollbackDocId', 'rollbackBefore', 'rollbackLabel',
+          'rolledBack', 'seq', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == messageId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.chatId is string && data.chatId == chatId && isValidId(data.chatId)
+        && data.role is string && data.role in ['user', 'model']
+        && data.text is string && data.text.size() <= 40000
+        && data.actionLabel is string && data.actionLabel.size() <= 80
+        && data.preferredApply is string && data.preferredApply in ['', 'insert', 'replace-selection', 'replace-note', 'prepend-properties']
+        && data.appliedNotice is string && data.appliedNotice.size() <= 160
+        && data.hasImage is bool
+        && data.rollbackDocId is string && (data.rollbackDocId == '' || isValidId(data.rollbackDocId))
+        && data.rollbackBefore is string && data.rollbackBefore.size() <= 250000
+        && data.rollbackLabel is string && data.rollbackLabel.size() <= 80
+        && data.rolledBack is bool
+        && data.seq is int && data.seq >= 0 && data.seq <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
     match /users/{userId}/workspaces/{workspaceId} {
       allow get: if isVerifiedOwner(userId) && isValidId(workspaceId);
@@ -231,6 +280,64 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'proseFont', 'accentPalette', 'updatedAt']);
       allow delete: if isVerifiedOwner(userId) && isValidId(prefId);
+    }
+
+    match /users/{userId}/aiChats/{chatId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(chatId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(chatId)
+        && isValidAiChat(incoming(), userId, chatId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(chatId)
+        && isValidAiChat(incoming(), userId, chatId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['messageCount', 'lastPreview', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'messageCount', 'lastPreview', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['docId', 'docTitle', 'messageCount', 'lastPreview', 'updatedAt'])
+        );
+      allow delete: if isVerifiedOwner(userId) && isValidId(chatId);
+
+      match /messages/{messageId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(chatId) && isValidId(messageId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isValidAiChatMessage(incoming(), userId, chatId, messageId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/aiChats/$(chatId));
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isValidAiChatMessage(incoming(), userId, chatId, messageId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().chatId == existing().chatId
+          && incoming().role == existing().role
+          && incoming().seq == existing().seq
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/aiChats/$(chatId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'appliedNotice', 'rollbackDocId', 'rollbackBefore', 'rollbackLabel', 'rolledBack', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'appliedNotice', 'rolledBack', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedOwner(userId) && isValidId(chatId) && isValidId(messageId);
+      }
     }
   }
 }

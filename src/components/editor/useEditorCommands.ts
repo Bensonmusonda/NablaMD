@@ -1,14 +1,20 @@
 import React, { useCallback } from 'react';
-import { getMarkdownCaretInfo, serializeInlineDomToMarkdown } from '../../lib/inlineDom';
+import {
+  findTokenIndexAtMarkdownOffset,
+  getMarkdownCaretInfo,
+  serializeInlineDomToMarkdown,
+  tokenizeInlineMarkdown,
+} from '../../lib/inlineDom';
 import { MarkdownBlock } from '../../lib/markdownEngine';
 import { EditorMode } from '../../types/folio';
-import { EditorSelectionSnapshot } from './types';
+import { CompiledInlinePlugins, EditorSelectionSnapshot } from './types';
 
 interface UseEditorCommandsOptions {
   docId: string;
   docContent: string;
   blocks: MarkdownBlock[];
   editorMode: EditorMode;
+  inlinePlugins: CompiledInlinePlugins;
   focusedLine: number | null;
   setFocusedLine: React.Dispatch<React.SetStateAction<number | null>>;
   setFocusedRawOffset: React.Dispatch<React.SetStateAction<number | null>>;
@@ -22,6 +28,7 @@ interface UseEditorCommandsOptions {
   focusBlockAt: (line: number, rawOffset: number) => void;
   handleCommitInlineText: (block: MarkdownBlock, nextText: string, isFullRawLine?: boolean) => void;
   getCurrentSelectionSnapshot: () => EditorSelectionSnapshot | null;
+  onOpenInlineMath: (line: number, tokenIdx: number, autoFocusVisual?: boolean) => void;
 }
 
 export function useEditorCommands({
@@ -29,6 +36,7 @@ export function useEditorCommands({
   docContent,
   blocks,
   editorMode,
+  inlinePlugins,
   focusedLine,
   setFocusedLine,
   setFocusedRawOffset,
@@ -42,6 +50,7 @@ export function useEditorCommands({
   focusBlockAt,
   handleCommitInlineText,
   getCurrentSelectionSnapshot,
+  onOpenInlineMath,
 }: UseEditorCommandsOptions) {
   const selectAll = useCallback(() => {
     if (editorMode === 'raw') {
@@ -529,6 +538,117 @@ export function useEditorCommands({
     ]
   );
 
+  const insertSmartMath = useCallback(() => {
+    if (editorMode === 'read') return;
+
+    if (editorMode === 'raw' && rawTextareaRef.current) {
+      const el = rawTextareaRef.current;
+      const val = el.value;
+      const start = el.selectionStart ?? val.length;
+      const end = el.selectionEnd ?? val.length;
+      const lineStart = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+      const nextNl = val.indexOf('\n', end);
+      const lineEnd = nextNl === -1 ? val.length : nextNl;
+      const currentLineText = val.slice(lineStart, lineEnd);
+
+      // On an empty line in raw mode, insert a $$ block; mid-line, insert inline $...$
+      if (start === end && currentLineText.trim() === '') {
+        insertMathBlock();
+        return;
+      }
+
+      const selected = val.slice(start, end);
+      const next = `${val.slice(0, start)}$${selected}$${val.slice(end)}`;
+      onChangeContent(docId, next);
+      requestAnimationFrame(() => {
+        el.focus();
+        const caret = start + 1 + selected.length;
+        el.setSelectionRange(caret, caret);
+      });
+      return;
+    }
+
+    const targetBlock =
+      focusedLine !== null
+        ? blocks.find((b) => b.startLine === focusedLine) ?? null
+        : blocks[blocks.length - 1] ?? null;
+
+    // On an empty line or when no editable text line is active, insert a centered $$ math block
+    const isEmptyOrNonInlineBlock =
+      !targetBlock ||
+      targetBlock.type === 'empty' ||
+      (targetBlock.type === 'paragraph' && targetBlock.content.trim() === '') ||
+      targetBlock.type === 'math-block' ||
+      targetBlock.type === 'code' ||
+      targetBlock.type === 'table' ||
+      targetBlock.type === 'image' ||
+      targetBlock.type === 'hr' ||
+      targetBlock.type === 'frontmatter' ||
+      targetBlock.type === 'plugin-block';
+
+    if (isEmptyOrNonInlineBlock) {
+      insertMathBlock();
+      return;
+    }
+
+    const el = lineElementsRef.current.get(targetBlock.startLine);
+    const hasPrefixInDom = el ? el.querySelector('[data-block-prefix]') !== null : false;
+    const prefixLen = targetBlock.prefix?.length || 0;
+
+    let selectedText = '';
+    let mdOffset = targetBlock.content.length;
+    let cur = targetBlock.content;
+
+    if (el) {
+      const sel = window.getSelection();
+      selectedText =
+        sel && sel.rangeCount > 0 && el.contains(sel.anchorNode) ? sel.toString() : '';
+      const caretInfo = getMarkdownCaretInfo(el);
+      cur = serializeInlineDomToMarkdown(el);
+      mdOffset = caretInfo.mdOffset;
+    }
+
+    const sanitizedSelected = selectedText.replace(/\r?\n+/g, ' ').replace(/\$/g, '').trim();
+    const inner = sanitizedSelected.length > 0 ? sanitizedSelected : ' ';
+    const tokenMd = `$${inner}$`;
+    const before = cur.slice(0, mdOffset);
+    const after = cur.slice(mdOffset + selectedText.length);
+    const nextText = `${before}${tokenMd}${after}`;
+
+    handleCommitInlineText(targetBlock, nextText, hasPrefixInDom);
+
+    // Compute the exact token index of the inserted inline math inside block.content
+    const nextContent = hasPrefixInDom ? nextText.slice(prefixLen) : nextText;
+    const tokenStartInContent = Math.max(0, mdOffset - (hasPrefixInDom ? prefixLen : 0));
+    const tokens = tokenizeInlineMarkdown(nextContent, inlinePlugins);
+    const insertedTokenIdx = findTokenIndexAtMarkdownOffset(
+      tokens,
+      tokenStartInContent + 1,
+      true,
+      true
+    );
+
+    setFocusedLine(null);
+    setFocusedRawOffset(null);
+    if (insertedTokenIdx !== null) {
+      onOpenInlineMath(targetBlock.startLine, insertedTokenIdx, true);
+    }
+  }, [
+    blocks,
+    docId,
+    editorMode,
+    focusedLine,
+    handleCommitInlineText,
+    inlinePlugins,
+    insertMathBlock,
+    lineElementsRef,
+    onChangeContent,
+    onOpenInlineMath,
+    rawTextareaRef,
+    setFocusedLine,
+    setFocusedRawOffset,
+  ]);
+
   return {
     selectAll,
     focusEnd,
@@ -543,6 +663,7 @@ export function useEditorCommands({
     replaceSelection,
     insertTable,
     insertMathBlock,
+    insertSmartMath,
     insertProperties,
     insertSnippet,
   };

@@ -134,10 +134,10 @@ const QUICK_SNIPPETS: Array<{
   },
   {
     id: 'math',
-    title: 'Inline math',
+    title: 'Insert math (block on empty line, inline in text)',
     prefix: '$',
     suffix: '$',
-    placeholder: 'x^2',
+    placeholder: '',
     renderContent: () => <Sigma className="w-[16px] h-[16px] stroke-[2.4]" />,
   },
 ];
@@ -162,6 +162,7 @@ function FolioWorkspaceShell() {
     showNoteMeta,
     setEditorMode,
     setShowNoteMeta,
+    selectDocument,
     updateDocumentContent,
     canUndo,
     canRedo,
@@ -637,6 +638,8 @@ function FolioWorkspaceShell() {
                       editorRef.current?.insertImage();
                     } else if (item.id === 'table') {
                       editorRef.current?.insertTable();
+                    } else if (item.id === 'math') {
+                      editorRef.current?.insertSmartMath();
                     } else {
                       editorRef.current?.insertSnippet(item.prefix, item.suffix, item.placeholder);
                     }
@@ -694,11 +697,13 @@ function FolioWorkspaceShell() {
           updateDocumentContent(activeDocument.id, next);
           showToast('Properties added');
         }}
-        onUndoLastEdit={() => {
-          undo();
-          showToast('Reverted change');
+        onRollbackDocumentContent={(docId, previousContent) => {
+          if (activeDocument?.id !== docId) {
+            selectDocument(docId);
+          }
+          updateDocumentContent(docId, previousContent);
+          showToast('Rolled back assistant change');
         }}
-        canUndo={canUndo && editorMode !== 'read'}
       />
 
       {/* Unified Settings Modal */}

@@ -220,11 +220,50 @@
   --ML__static-fonts: true;
 }
 
+.katex,
+.katex-html {
+  white-space: nowrap !important;
+}
+
+.katex-display-wrap {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  text-align: center;
+}
+
+.katex-display-wrap .katex-display {
+  display: inline-block;
+  min-width: 100%;
+  width: max-content;
+  margin: 0.2rem 0;
+  text-align: center;
+  white-space: nowrap !important;
+}
+
+.katex-display-wrap .katex-display > .katex {
+  display: inline-block;
+  white-space: nowrap !important;
+}
+
+.nabla-inline-math {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: middle;
+  white-space: nowrap !important;
+  line-height: 1.35;
+  -webkit-overflow-scrolling: touch;
+}
+
 math-field.nabla-math-field {
   display: inline-block;
-  width: auto;
-  min-width: min(100%, 200px);
-  max-width: 100%;
+  width: max-content;
+  min-width: 100%;
+  max-width: none;
+  white-space: nowrap;
   padding: 6px 10px;
   font-size: 1.3rem;
   line-height: 1.4;
@@ -247,6 +286,12 @@ math-field.nabla-math-field {
   --placeholder-opacity: 0.78;
   --smart-fence-opacity: 0.5;
   --keyboard-zindex: 60;
+}
+
+math-field.nabla-math-field.nabla-math-field-compact {
+  padding: 3px 8px;
+  font-size: 1.12rem;
+  line-height: 1.35;
 }
 
 .sepia math-field.nabla-math-field {
@@ -274,6 +319,8 @@ math-field.nabla-math-field::part(container) {
 math-field.nabla-math-field::part(content) {
   padding: 2px 0;
   width: auto;
+  white-space: nowrap;
+  overflow: visible;
   justify-content: safe center;
 }
 
@@ -282,3 +329,16 @@ math-field.nabla-math-field::part(menu-toggle) {
   display: none !important;
 }
 
+@keyframes nabla-stop-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-nabla-stop-orbit {
+  animation: nabla-stop-orbit 1.15s linear infinite;
+  will-change: transform;
+}

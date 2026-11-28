@@ -26,12 +26,13 @@ import {
   Quote,
   Sigma,
   SlidersHorizontal,
-  Sparkles,
   Table2,
   Trash2,
+  Type,
 } from 'lucide-react';
 import { MarkdownBlock } from '../../lib/markdownEngine';
 import { EditorMode } from '../../types/folio';
+import { AiAssistantIcon } from '../AiAssistantIcon';
 import { ContextMenuItem } from '../ContextMenu';
 import { EditorContextMenuState, EditorSelectionSnapshot } from './types';
 
@@ -223,7 +224,7 @@ export function useEditorContextMenu({
         items.push({
           id: 'sel-ask-ai',
           label: 'Ask Assistant',
-          icon: <Sparkles className="w-3.5 h-3.5" />,
+          icon: <AiAssistantIcon className="w-3.5 h-3.5" />,
           separatorBefore: items.length > 0,
           onSelect: () => {
             const singleSel = editorContextMenu.singleLineSelection;
@@ -276,7 +277,7 @@ export function useEditorContextMenu({
         items.push({
           id: 'sel-format-submenu',
           label: 'Format Selection',
-          icon: <Sparkles className="w-3.5 h-3.5" />,
+          icon: <Type className="w-3.5 h-3.5" />,
           children: [
             {
               id: 'fmt-bold',
@@ -468,7 +469,7 @@ export function useEditorContextMenu({
           {
             id: 'turn-callout-idea',
             label: 'Idea Callout',
-            icon: <Sparkles className="w-3.5 h-3.5" />,
+            icon: <Lightbulb className="w-3.5 h-3.5" />,
             onSelect: () => convertTo('> [!IDEA] '),
           },
         ],

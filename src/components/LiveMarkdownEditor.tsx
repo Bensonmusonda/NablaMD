@@ -276,11 +276,38 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       [activeDoc.id, editorMode]
     );
 
+    const inlineMath = useInlineMathAssistant({
+      blocks,
+      editorMode,
+      focusedLine,
+      focusedRawOffset,
+      inlinePlugins,
+      replaceLines,
+      focusBlockAt,
+      setFocusedLine,
+      setFocusedRawOffset,
+      setEditingMathLine,
+    });
+
+    const handleConvertMathBlockToInline = useCallback(
+      (block: MarkdownBlock) => {
+        const flattened = block.content.replace(/\r?\n+/g, ' ').replace(/\$/g, '').trim();
+        const inner = flattened.length > 0 ? flattened : ' ';
+        replaceLines(block.startLine, block.endLine, `$${inner}$`);
+        setEditingMathLine(null);
+        setFocusedLine(null);
+        setFocusedRawOffset(null);
+        inlineMath.openPinnedInlineMath(block.startLine, 0, true);
+      },
+      [inlineMath, replaceLines]
+    );
+
     const commands = useEditorCommands({
       docId: activeDoc.id,
       docContent: activeDoc.content,
       blocks,
       editorMode,
+      inlinePlugins,
       focusedLine,
       setFocusedLine,
       setFocusedRawOffset,
@@ -294,6 +321,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       focusBlockAt,
       handleCommitInlineText,
       getCurrentSelectionSnapshot,
+      onOpenInlineMath: inlineMath.openPinnedInlineMath,
     });
 
     const openInsertImageModal = useCallback(() => {
@@ -669,6 +697,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         replaceSelection: commands.replaceSelection,
         insertTable: commands.insertTable,
         insertMathBlock: commands.insertMathBlock,
+        insertSmartMath: commands.insertSmartMath,
         insertImage: openInsertImageModal,
         insertProperties: commands.insertProperties,
         insertSnippet: commands.insertSnippet,
@@ -697,16 +726,6 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       replaceLines,
       focusBlockAt,
       selectAll: commands.selectAll,
-    });
-
-    const inlineMath = useInlineMathAssistant({
-      blocks,
-      editorMode,
-      focusedLine,
-      focusedRawOffset,
-      inlinePlugins,
-      replaceLines,
-      focusBlockAt,
     });
 
     const openBlockContextMenu = useCallback(
@@ -786,6 +805,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       handleCaretOffsetChange,
       handleCommitInlineText,
       convertLineToMathBlock,
+      onOpenInlineMath: inlineMath.openPinnedInlineMath,
+      onConvertMathBlockToInline: handleConvertMathBlockToInline,
       handleKeyDownBlock,
       toggleCheckbox,
       duplicateBlock: commands.duplicateBlock,
@@ -936,11 +957,15 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             activeInlineMath={inlineMath.activeInlineMath}
             renderedHtml={inlineMath.inlineMathPreview.rendered.html}
             hints={inlineMath.inlineMathPreview.hints}
+            isPinned={inlineMath.isPinned}
+            autoFocusVisual={inlineMath.autoFocusVisual}
             showPicker={inlineMath.showInlineMathPicker}
             onTogglePicker={inlineMath.togglePicker}
-            onDismiss={inlineMath.dismiss}
-            onApplyEdit={inlineMath.applyInlineMathEdit}
-            onPickItem={inlineMath.handlePickInlineMathItem}
+            onPinSession={inlineMath.pinActiveInlineMath}
+            onDone={inlineMath.doneEditing}
+            onDismissOutside={inlineMath.dismissOutside}
+            onUpdateLatex={inlineMath.updateInlineMathLatex}
+            onConvertToBlock={inlineMath.convertToMathBlock}
           />
         )}
 

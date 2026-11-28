@@ -210,10 +210,26 @@ export const LATEX_CATEGORIES: LatexCatalogCategory[] = [
     items: [
       {
         id: 'matrix',
-        label: '2×2 Matrix',
+        label: 'Matrix ( )',
         snippet: '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
         visualSnippet: '\\begin{pmatrix} #? & #? \\\\ #? & #? \\end{pmatrix}',
         previewLatex: '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
+        selectionRange: [16, 17],
+      },
+      {
+        id: 'bmatrix',
+        label: 'Matrix [ ]',
+        snippet: '\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}',
+        visualSnippet: '\\begin{bmatrix} #? & #? \\\\ #? & #? \\end{bmatrix}',
+        previewLatex: '\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}',
+        selectionRange: [16, 17],
+      },
+      {
+        id: 'vmatrix',
+        label: 'Det | |',
+        snippet: '\\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix}',
+        visualSnippet: '\\begin{vmatrix} #? & #? \\\\ #? & #? \\end{vmatrix}',
+        previewLatex: '\\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix}',
         selectionRange: [16, 17],
       },
       {
@@ -223,6 +239,14 @@ export const LATEX_CATEGORIES: LatexCatalogCategory[] = [
         visualSnippet: '\\begin{cases} #? & #? \\\\ #? & #? \\end{cases}',
         previewLatex: '\\begin{cases} a & x > 0 \\\\ b & x \\leq 0 \\end{cases}',
         selectionRange: [14, 15],
+      },
+      {
+        id: 'aligned',
+        label: 'Aligned',
+        snippet: '\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}',
+        visualSnippet: '\\begin{aligned} #? &= #? \\\\ #? &= #? \\end{aligned}',
+        previewLatex: '\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}',
+        selectionRange: [16, 17],
       },
       {
         id: 'parens',

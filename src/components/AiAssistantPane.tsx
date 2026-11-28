@@ -1,38 +1,69 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  ArrowLeft,
   ArrowUp,
   BookOpenText,
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
+  CornerDownRight,
   FilePlus2,
   FileText,
+  History,
+  Image as ImageIcon,
+  ImagePlus,
+  LayoutGrid,
   ListChecks,
+  Lock,
+  MailCheck,
+  MoreHorizontal,
   PenLine,
+  Pencil,
+  RefreshCw,
   Replace,
   RotateCcw,
+  Search,
   Sigma,
   SlidersHorizontal,
-  Sparkles,
   Square,
+  SquarePen,
   Table2,
   Trash2,
-  Undo2,
-  Wand2,
   X,
 } from 'lucide-react';
 import { useFolio } from '../context/FolioContext';
-import { CODE_TOKEN_CLASSES, tokenizeCodeLines } from '../lib/codeHighlight';
-import { parseMarkdownBlocks } from '../lib/markdownEngine';
-import { renderMathHtml } from '../lib/mathRender';
-import { compileActivePlugins, PLUGIN_ACCENT_STYLES } from '../lib/pluginEngine';
-import { InlineMarkdownRenderer } from './InlineMarkdownRenderer';
+import {
+  AiChatSummary,
+  deleteUserAiChat,
+  deriveChatTitleFromPrompt,
+  loadAiChatMessages,
+  makeChatEntityId,
+  persistAiChatTurn,
+  PersistedApplyMode,
+  persistMessageRollbackSnapshot,
+  persistMessageRolledBackState,
+  renameUserAiChat,
+  subscribeUserAiChats,
+} from '../lib/aiChats';
+import { compileActivePlugins } from '../lib/pluginEngine';
+import { AiAssistantIcon } from './AiAssistantIcon';
+import { AiMarkdownMessage } from './AiMarkdownMessage';
+import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { EditorSelectionSnapshot } from './LiveMarkdownEditor';
 
 export type AiContextScope = 'note' | 'selection' | 'workspace';
 export type AiReasoningMode = 'quick' | 'deep';
 export type AiApplyMode = 'insert' | 'replace-selection' | 'replace-note' | 'prepend-properties';
+
+interface MessageRollbackState {
+  docId: string;
+  beforeContent: string;
+  label: string;
+  rolledBack: boolean;
+}
 
 interface AiChatMessage {
   id: string;
@@ -44,6 +75,31 @@ interface AiChatMessage {
   statusNotice?: string;
   error?: string;
   appliedNotice?: string;
+  hasImage?: boolean;
+  imagePreviewUrl?: string;
+  rollback?: MessageRollbackState;
+  seq: number;
+}
+
+interface AiUsageState {
+  creditsUsed: number;
+  creditsLimit: number;
+  remaining: number;
+  resetsAt: string;
+  actionCosts: {
+    chat: number;
+    deepReasoning: number;
+    vision: number;
+  };
+  maxInputChars: number;
+  maxImageBytes: number;
+}
+
+interface AttachedImageDraft {
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  sizeBytes: number;
 }
 
 interface QuickCapability {
@@ -69,14 +125,14 @@ interface AiAssistantPaneProps {
   ) => boolean;
   onReplaceEntireNote: (markdown: string) => void;
   onPrependProperties: (frontmatter: string) => void;
-  onUndoLastEdit: () => void;
-  canUndo: boolean;
+  onRollbackDocumentContent: (docId: string, previousContent: string) => void;
 }
 
 const PANE_WIDTH_STORAGE_KEY = 'folio_ai_pane_width';
-const DEFAULT_PANE_WIDTH = 368;
-const MIN_PANE_WIDTH = 300;
+const DEFAULT_PANE_WIDTH = 388;
+const MIN_PANE_WIDTH = 310;
 const MAX_PANE_WIDTH = 560;
+const DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
 function loadStoredPaneWidth(): number {
   try {
@@ -125,6 +181,43 @@ function deriveNoteTitleFromMarkdown(raw: string, fallback: string): string {
   return fallback;
 }
 
+function formatResetDate(iso: string | undefined): string {
+  if (!iso) return 'the next billing cycle';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'the next billing cycle';
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(date);
+}
+
+function formatRelativeTime(ts: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return 'Yesterday';
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(
+    new Date(ts)
+  );
+}
+
+function formatLastDate(ts: number): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(date);
+}
+
 const QUICK_CAPABILITIES: QuickCapability[] = [
   {
     id: 'summarize',
@@ -142,7 +235,7 @@ const QUICK_CAPABILITIES: QuickCapability[] = [
     prompt:
       'Rewrite and polish the text for clarity, flow, and precision while preserving its voice, Markdown formatting, math, and [[Wiki-Links]]. Output only the revised Markdown ready to apply.',
     preferredApply: 'replace-note',
-    icon: <Wand2 className="w-4 h-4" />,
+    icon: <PenLine className="w-4 h-4" />,
   },
   {
     id: 'tasks',
@@ -160,7 +253,7 @@ const QUICK_CAPABILITIES: QuickCapability[] = [
     prompt:
       'Continue writing from where this note leaves off, matching the existing tone, structure, and Markdown style. Output only the continuation Markdown.',
     preferredApply: 'insert',
-    icon: <PenLine className="w-4 h-4" />,
+    icon: <FileText className="w-4 h-4" />,
   },
   {
     id: 'explain',
@@ -192,341 +285,27 @@ const QUICK_CAPABILITIES: QuickCapability[] = [
 ];
 
 const FOLLOW_UP_PROMPTS = [
-  { id: 'shorter', label: 'Make shorter', prompt: 'Condense your previous response to half the length while keeping the core points.' },
-  { id: 'examples', label: 'Add examples', prompt: 'Expand the previous answer with 2 concrete examples.' },
-  { id: 'tasks', label: 'Convert to tasks', prompt: 'Convert your previous response into a clean `- [ ]` task checklist.' },
-  { id: 'table', label: 'Format as table', prompt: 'Reformat your previous response into a clean Markdown table.' },
+  {
+    id: 'shorter',
+    label: 'Make shorter',
+    prompt: 'Condense your previous response to half the length while keeping the core points.',
+  },
+  {
+    id: 'examples',
+    label: 'Add examples',
+    prompt: 'Expand the previous answer with 2 concrete examples.',
+  },
+  {
+    id: 'tasks',
+    label: 'Convert to tasks',
+    prompt: 'Convert your previous response into a clean `- [ ]` task checklist.',
+  },
+  {
+    id: 'table',
+    label: 'Format as table',
+    prompt: 'Reformat your previous response into a clean Markdown table.',
+  },
 ];
-
-interface AiMarkdownMessageProps {
-  markdown: string;
-  inlinePlugins: ReturnType<typeof compileActivePlugins>['inlinePlugins'];
-  blockPlugins: ReturnType<typeof compileActivePlugins>['blockPlugins'];
-  canInsert: boolean;
-  onWikiLinkClick: (target: string) => void;
-  onInsertSnippet: (snippet: string) => void;
-  onCopySnippet: (snippet: string) => void;
-}
-
-const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
-  markdown,
-  inlinePlugins,
-  blockPlugins,
-  canInsert,
-  onWikiLinkClick,
-  onInsertSnippet,
-  onCopySnippet,
-}) => {
-  const blocks = useMemo(
-    () => parseMarkdownBlocks(markdown, blockPlugins),
-    [markdown, blockPlugins]
-  );
-
-  return (
-    <div className="space-y-2 text-[13.5px] leading-[1.6] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] break-words">
-      {blocks.map((block) => {
-        if (block.type === 'empty') {
-          return <div key={block.id} className="h-1" />;
-        }
-
-        if (block.type === 'hr') {
-          return (
-            <hr
-              key={block.id}
-              className="my-2 border-t border-black/10 sepia:border-[#DDD2BE] dark:border-white/10"
-            />
-          );
-        }
-
-        if (block.type === 'frontmatter') {
-          return (
-            <div
-              key={block.id}
-              className="rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] overflow-hidden"
-            >
-              <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] text-[11px] font-mono text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
-                <span>yaml properties</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onCopySnippet(block.raw)}
-                    className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                  >
-                    Copy
-                  </button>
-                  {canInsert && (
-                    <button
-                      type="button"
-                      onClick={() => onInsertSnippet(block.raw)}
-                      className="px-1.5 py-0.5 rounded text-[var(--folio-accent-fg)] hover:bg-[var(--folio-accent-soft)] cursor-pointer"
-                    >
-                      Insert
-                    </button>
-                  )}
-                </div>
-              </div>
-              <pre className="p-2.5 text-xs font-mono overflow-x-auto leading-relaxed">
-                {block.content}
-              </pre>
-            </div>
-          );
-        }
-
-        if (block.type === 'code') {
-          const tokenizedLines = tokenizeCodeLines(block.content, block.language);
-          return (
-            <div
-              key={block.id}
-              className="rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] overflow-hidden"
-            >
-              <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] text-[11px] font-mono text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
-                <span>{block.language || 'code'}</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onCopySnippet(block.content)}
-                    className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                  >
-                    Copy
-                  </button>
-                  {canInsert && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onInsertSnippet(
-                          block.language?.toLowerCase() === 'markdown' ||
-                            block.language?.toLowerCase() === 'md'
-                            ? block.content
-                            : block.raw
-                        )
-                      }
-                      className="px-1.5 py-0.5 rounded text-[var(--folio-accent-fg)] hover:bg-[var(--folio-accent-soft)] cursor-pointer"
-                    >
-                      Insert
-                    </button>
-                  )}
-                </div>
-              </div>
-              <pre className="p-2.5 text-xs font-mono overflow-x-auto leading-relaxed">
-                {tokenizedLines.map((lineTokens, li) => (
-                  <div key={li} className="min-h-[1.35em]">
-                    {lineTokens.length === 0 ? (
-                      ' '
-                    ) : (
-                      lineTokens.map((tok, ti) => (
-                        <span key={ti} className={CODE_TOKEN_CLASSES[tok.kind]}>
-                          {tok.text}
-                        </span>
-                      ))
-                    )}
-                  </div>
-                ))}
-              </pre>
-            </div>
-          );
-        }
-
-        if (block.type === 'math-block') {
-          const { html, error } = renderMathHtml(block.content, true);
-          return (
-            <div
-              key={block.id}
-              className="rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] px-3 py-2.5 overflow-x-auto"
-            >
-              {html && !error ? (
-                <div
-                  className="text-center"
-                  dangerouslySetInnerHTML={{ __html: html }}
-                />
-              ) : (
-                <pre className="text-xs font-mono">{block.content}</pre>
-              )}
-            </div>
-          );
-        }
-
-        if (block.type === 'table') {
-          const headers = block.tableHeaders || [];
-          const rows = block.tableRows || [];
-          const alignments = block.tableAlignments || [];
-          return (
-            <div
-              key={block.id}
-              className="rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] overflow-x-auto bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12]"
-            >
-              <table className="w-full border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-black/[0.025] dark:bg-white/[0.03]">
-                    {headers.map((h, ci) => (
-                      <th
-                        key={ci}
-                        style={{ textAlign: alignments[ci] || 'left' }}
-                        className="px-2.5 py-2 font-semibold whitespace-nowrap"
-                      >
-                        <InlineMarkdownRenderer
-                          text={h}
-                          inlinePlugins={inlinePlugins}
-                          onWikiLinkClick={onWikiLinkClick}
-                        />
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((row, ri) => (
-                    <tr
-                      key={ri}
-                      className="border-t border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262932]/70"
-                    >
-                      {headers.map((_, ci) => (
-                        <td
-                          key={ci}
-                          style={{ textAlign: alignments[ci] || 'left' }}
-                          className="px-2.5 py-1.5 align-top min-w-[90px]"
-                        >
-                          <InlineMarkdownRenderer
-                            text={row[ci] || ''}
-                            inlinePlugins={inlinePlugins}
-                            onWikiLinkClick={onWikiLinkClick}
-                          />
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        }
-
-        if (block.type === 'heading') {
-          const sizeClass =
-            block.level === 1
-              ? 'text-base font-semibold pt-1'
-              : block.level === 2
-                ? 'text-[14.5px] font-semibold pt-1'
-                : 'text-[13.5px] font-semibold pt-0.5';
-          return (
-            <div key={block.id} className={`${sizeClass} tracking-tight`}>
-              <InlineMarkdownRenderer
-                text={block.content}
-                inlinePlugins={inlinePlugins}
-                onWikiLinkClick={onWikiLinkClick}
-              />
-            </div>
-          );
-        }
-
-        if (block.type === 'task') {
-          return (
-            <div
-              key={block.id}
-              style={{ paddingLeft: `${(block.indent || 0) * 14}px` }}
-              className="flex items-start gap-2"
-            >
-              <span
-                aria-hidden="true"
-                className={`mt-1 w-3.5 h-3.5 rounded-[4px] border shrink-0 flex items-center justify-center ${
-                  block.checked
-                    ? 'bg-[var(--folio-accent)] border-[var(--folio-accent)] text-white'
-                    : 'border-[#A3A3A3] sepia:border-[#8A7763] dark:border-[#52525B]'
-                }`}
-              >
-                {block.checked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-              </span>
-              <span className={block.checked ? 'line-through opacity-60' : ''}>
-                <InlineMarkdownRenderer
-                  text={block.content}
-                  inlinePlugins={inlinePlugins}
-                  onWikiLinkClick={onWikiLinkClick}
-                />
-              </span>
-            </div>
-          );
-        }
-
-        if (block.type === 'bullet') {
-          return (
-            <div
-              key={block.id}
-              style={{ paddingLeft: `${(block.indent || 0) * 14}px` }}
-              className="flex items-start gap-2"
-            >
-              <span
-                aria-hidden="true"
-                className="mt-[0.58em] w-1.5 h-1.5 rounded-full bg-[#737373] sepia:bg-[#8A7763] dark:bg-[#71717A] shrink-0"
-              />
-              <span className="flex-1 min-w-0">
-                <InlineMarkdownRenderer
-                  text={block.content}
-                  inlinePlugins={inlinePlugins}
-                  onWikiLinkClick={onWikiLinkClick}
-                />
-              </span>
-            </div>
-          );
-        }
-
-        if (block.type === 'ordered') {
-          return (
-            <div
-              key={block.id}
-              style={{ paddingLeft: `${(block.indent || 0) * 14}px` }}
-              className="flex items-start gap-2"
-            >
-              <span className="font-mono text-xs text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] tabular-nums shrink-0 mt-[0.15em]">
-                {block.orderedMarker || '1.'}
-              </span>
-              <span className="flex-1 min-w-0">
-                <InlineMarkdownRenderer
-                  text={block.content}
-                  inlinePlugins={inlinePlugins}
-                  onWikiLinkClick={onWikiLinkClick}
-                />
-              </span>
-            </div>
-          );
-        }
-
-        if (block.type === 'blockquote' || block.type === 'plugin-block') {
-          const accent = block.pluginMatch?.plugin.accentColor || 'blue';
-          const styles = PLUGIN_ACCENT_STYLES[accent] || PLUGIN_ACCENT_STYLES.blue;
-          return (
-            <div
-              key={block.id}
-              className={`rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] px-3 py-2 text-[13px] ${
-                block.type === 'plugin-block'
-                  ? `${styles.surface} ${styles.text}`
-                  : 'bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] text-[#404040] sepia:text-[#4E3F30] dark:text-[#D4D4D8]'
-              }`}
-            >
-              {block.pluginMatch?.plugin.labelPrefix && (
-                <div className={`text-[11px] font-semibold mb-0.5 ${styles.accentText}`}>
-                  {block.pluginMatch.plugin.labelPrefix}
-                </div>
-              )}
-              <InlineMarkdownRenderer
-                text={block.content}
-                inlinePlugins={inlinePlugins}
-                onWikiLinkClick={onWikiLinkClick}
-              />
-            </div>
-          );
-        }
-
-        return (
-          <p key={block.id}>
-            <InlineMarkdownRenderer
-              text={block.content}
-              inlinePlugins={inlinePlugins}
-              onWikiLinkClick={onWikiLinkClick}
-            />
-          </p>
-        );
-      })}
-    </div>
-  );
-};
 
 export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   isOpen,
@@ -539,10 +318,12 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   onReplaceSelectionInNote,
   onReplaceEntireNote,
   onPrependProperties,
-  onUndoLastEdit,
-  canUndo,
+  onRollbackDocumentContent,
 }) => {
   const {
+    user,
+    authReady,
+    signInWithGoogle,
     activeWorkspace,
     activeDocument,
     documents,
@@ -560,19 +341,46 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
 
+  const [paneView, setPaneView] = useState<'chat' | 'history'>('chat');
   const [scope, setScope] = useState<AiContextScope>('note');
   const [reasoning, setReasoning] = useState<AiReasoningMode>('quick');
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [activeChatTitle, setActiveChatTitle] = useState<string>('');
   const [messages, setMessages] = useState<AiChatMessage[]>([]);
+  const [savedChats, setSavedChats] = useState<AiChatSummary[]>([]);
+  const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+  const [historySearch, setHistorySearch] = useState('');
+  const [editingChatId, setEditingChatId] = useState<string | null>(null);
+  const [editingChatTitle, setEditingChatTitle] = useState('');
+  const [chatMenuState, setChatMenuState] = useState<{
+    chat: AiChatSummary;
+    anchorEl: HTMLElement;
+  } | null>(null);
+
   const [promptInput, setPromptInput] = useState('');
+  const [attachedImage, setAttachedImage] = useState<AttachedImageDraft | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [showActionsBar, setShowActionsBar] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [usage, setUsage] = useState<AiUsageState | null>(null);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const [quotaExhaustedNotice, setQuotaExhaustedNotice] = useState<{
+    message: string;
+    resetsAt?: string;
+  } | null>(null);
+  const [rateLimitUntilMs, setRateLimitUntilMs] = useState<number>(0);
+  const [rateLimitRemainingSec, setRateLimitRemainingSec] = useState<number>(0);
+  const [isRefreshingVerify, setIsRefreshingVerify] = useState(false);
+  const [isSigningIn, setIsSigningIn] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const lastAppliedDocIdRef = useRef<string | undefined>(activeDocument?.id);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isVerifiedUser = Boolean(user && user.emailVerified);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -597,13 +405,6 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     }
   }, [pinnedSelection]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reset applied badges when changing documents, abort any stale stream if unmounting
-  useEffect(() => {
-    if (lastAppliedDocIdRef.current !== activeDocument?.id) {
-      lastAppliedDocIdRef.current = activeDocument?.id;
-    }
-  }, [activeDocument?.id]);
-
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
@@ -618,9 +419,109 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     }
   }, [paneWidth]);
 
+  // Countdown timer when rate-limited (429)
+  useEffect(() => {
+    if (!rateLimitUntilMs) {
+      setRateLimitRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((rateLimitUntilMs - Date.now()) / 1000));
+      setRateLimitRemainingSec(rem);
+      if (rem === 0) {
+        setRateLimitUntilMs(0);
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [rateLimitUntilMs]);
+
+  // Clear local chat state when user signs out or switches accounts
+  const lastUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    const uid = user?.uid ?? null;
+    if (lastUidRef.current !== uid) {
+      lastUidRef.current = uid;
+      abortRef.current?.abort();
+      setIsStreaming(false);
+      setActiveChatId(null);
+      setActiveChatTitle('');
+      setMessages([]);
+      setSavedChats([]);
+      setUsage(null);
+      setUsageError(null);
+      setQuotaExhaustedNotice(null);
+      setPaneView('chat');
+      setAttachedImage(null);
+    }
+  }, [user?.uid]);
+
+  // Subscribe to per-user persisted AI chat sessions in Firestore
+  useEffect(() => {
+    if (!user || !user.emailVerified) {
+      setSavedChats([]);
+      return;
+    }
+    const unsub = subscribeUserAiChats(
+      user.uid,
+      (chats) => {
+        setSavedChats(chats);
+      },
+      (err) => {
+        console.warn('AI chat history listener failed:', err);
+      }
+    );
+    return unsub;
+  }, [user]);
+
+  const fetchUsageSummary = useCallback(async () => {
+    if (!user || !user.emailVerified) return;
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/ai/usage', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          Accept: 'application/json',
+        },
+      });
+      if (!res.ok) {
+        let msg = `Unable to load usage (${res.status})`;
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson?.error) msg = errJson.error;
+        } catch {
+          // Ignore parse failure
+        }
+        setUsageError(msg);
+        return;
+      }
+      const data = (await res.json()) as AiUsageState;
+      setUsage(data);
+      setUsageError(null);
+      if (data.remaining === 0) {
+        setQuotaExhaustedNotice({
+          message: `You've used all ${data.creditsLimit} monthly credits.`,
+          resetsAt: data.resetsAt,
+        });
+      } else {
+        setQuotaExhaustedNotice(null);
+      }
+    } catch {
+      // Keep UI usable if offline
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (isOpen && isVerifiedUser) {
+      void fetchUsageSummary();
+    }
+  }, [fetchUsageSummary, isOpen, isVerifiedUser]);
+
   const lastMessageTextLen = messages[messages.length - 1]?.text.length ?? 0;
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || paneView !== 'chat') return;
     requestAnimationFrame(() => {
       const scroller = scrollContainerRef.current;
       if (scroller) {
@@ -632,7 +533,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
       }
     });
-  }, [isOpen, isStreaming, messages.length, lastMessageTextLen]);
+  }, [isOpen, paneView, isStreaming, messages.length, lastMessageTextLen]);
 
   const workspaceDocs = useMemo(() => {
     if (!activeWorkspace) return [];
@@ -659,6 +560,25 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
   const canModifyActiveNote = Boolean(activeDocument) && editorMode !== 'read';
 
+  const currentEstimatedCost = useMemo(() => {
+    const costs = usage?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 };
+    if (attachedImage) return costs.vision;
+    if (reasoning === 'deep') return costs.deepReasoning;
+    return costs.chat;
+  }, [attachedImage, reasoning, usage?.actionCosts]);
+
+  const filteredChats = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return savedChats;
+    return savedChats.filter((c) => c.title.toLowerCase().includes(q));
+  }, [historySearch, savedChats]);
+
+  useEffect(() => {
+    if (!isOpen || paneView !== 'history') {
+      setChatMenuState(null);
+    }
+  }, [isOpen, paneView]);
+
   const startPaneResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -676,7 +596,6 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     document.body.style.userSelect = 'none';
 
     const onPointerMove = (moveEvent: PointerEvent) => {
-      // Dragging left edge: moving pointer left increases width
       const delta = startX - moveEvent.clientX;
       const next = Math.round(Math.min(maxWidth, Math.max(MIN_PANE_WIDTH, startWidth + delta)));
       setPaneWidth(next);
@@ -702,6 +621,151 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     setIsStreaming(false);
   }, []);
 
+  const startNewChat = useCallback(() => {
+    stopGeneration();
+    setActiveChatId(null);
+    setActiveChatTitle('');
+    setMessages([]);
+    setShowActionsBar(false);
+    setPaneView('chat');
+    setAttachedImage(null);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, [stopGeneration]);
+
+  const handleOpenSavedChat = useCallback(
+    async (chat: AiChatSummary) => {
+      if (!user) return;
+      stopGeneration();
+      setLoadingChatId(chat.id);
+      try {
+        const persisted = await loadAiChatMessages(user.uid, chat.id);
+        const hydrated: AiChatMessage[] = persisted.map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: m.text,
+          actionLabel: m.actionLabel || undefined,
+          preferredApply: (m.preferredApply || undefined) as AiApplyMode | undefined,
+          appliedNotice: m.appliedNotice || undefined,
+          hasImage: m.hasImage,
+          seq: m.seq,
+          rollback: m.rollbackDocId
+            ? {
+                docId: m.rollbackDocId,
+                beforeContent: m.rollbackBefore,
+                label: m.rollbackLabel || m.appliedNotice || 'Applied change',
+                rolledBack: m.rolledBack,
+              }
+            : undefined,
+        }));
+        setActiveChatId(chat.id);
+        setActiveChatTitle(chat.title);
+        setMessages(hydrated);
+        setShowActionsBar(false);
+        setPaneView('chat');
+      } catch {
+        showToast('Could not load saved chat');
+      } finally {
+        setLoadingChatId(null);
+      }
+    },
+    [showToast, stopGeneration, user]
+  );
+
+  const handleDeleteSavedChat = useCallback(
+    async (chatId: string) => {
+      if (!user) return;
+      if (activeChatId === chatId) {
+        startNewChat();
+      }
+      try {
+        await deleteUserAiChat(user.uid, chatId);
+        showToast('Chat deleted');
+      } catch {
+        showToast('Could not delete chat');
+      }
+    },
+    [activeChatId, showToast, startNewChat, user]
+  );
+
+  const handleCommitRenameChat = useCallback(
+    async (chatId: string) => {
+      if (!user) return;
+      const trimmed = editingChatTitle.trim();
+      setEditingChatId(null);
+      if (!trimmed) return;
+      if (activeChatId === chatId) {
+        setActiveChatTitle(trimmed);
+      }
+      try {
+        await renameUserAiChat(user.uid, chatId, trimmed);
+      } catch {
+        showToast('Could not rename chat');
+      }
+    },
+    [activeChatId, editingChatTitle, showToast, user]
+  );
+
+  const chatMenuItems = useMemo<ContextMenuItem[]>(() => {
+    if (!chatMenuState) return [];
+    const targetChat = chatMenuState.chat;
+    return [
+      {
+        id: 'rename-chat',
+        label: 'Rename',
+        icon: <Pencil className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          setEditingChatId(targetChat.id);
+          setEditingChatTitle(targetChat.title);
+        },
+      },
+      {
+        id: 'delete-chat',
+        label: 'Delete',
+        icon: <Trash2 className="w-3.5 h-3.5" />,
+        destructive: true,
+        separatorBefore: true,
+        onSelect: () => {
+          void handleDeleteSavedChat(targetChat.id);
+        },
+      },
+    ];
+  }, [chatMenuState, handleDeleteSavedChat]);
+
+  const handlePickImageFile = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      const maxBytes = usage?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+      if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+        showToast('Only PNG, JPEG, WebP, or GIF images are supported');
+        return;
+      }
+      if (file.size > maxBytes) {
+        showToast(`Image exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setAttachedImage({
+            name: file.name,
+            mimeType: file.type,
+            dataUrl: reader.result,
+            sizeBytes: file.size,
+          });
+        }
+      };
+      reader.onerror = () => {
+        showToast('Failed to read image file');
+      };
+      reader.readAsDataURL(file);
+    },
+    [showToast, usage?.maxImageBytes]
+  );
+
   const sendPrompt = useCallback(
     async (
       userText: string,
@@ -714,35 +778,58 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       const trimmed = userText.trim();
       if (!trimmed || isStreaming) return;
 
+      if (!user || !user.emailVerified) {
+        showToast('Sign in with a verified account to use Nabla Assistant');
+        return;
+      }
+
+      if (rateLimitUntilMs > Date.now()) {
+        const waitSec = Math.ceil((rateLimitUntilMs - Date.now()) / 1000);
+        showToast(`Rate limit active — wait ${waitSec}s`);
+        return;
+      }
+
       const selectionSnapshot =
         scope === 'selection' && pinnedSelection?.text.trim() ? pinnedSelection : null;
 
+      const prior = options?.baseMessages ?? messages;
+      const nextSeq = prior.length > 0 ? Math.max(...prior.map((m) => m.seq)) + 1 : 0;
+
+      const pendingImage = attachedImage;
+      const userMsgId = makeChatEntityId('u');
+      const modelMsgId = makeChatEntityId('m');
+
       const userMessage: AiChatMessage = {
-        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: userMsgId,
         role: 'user',
         text: trimmed,
         actionLabel: options?.actionLabel,
+        hasImage: Boolean(pendingImage),
+        imagePreviewUrl: pendingImage?.dataUrl,
+        seq: nextSeq,
       };
 
-      const modelMsgId = `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const resolvedPreferredApply: AiApplyMode =
+        selectionSnapshot && options?.preferredApply === 'replace-note'
+          ? 'replace-selection'
+          : options?.preferredApply || (selectionSnapshot ? 'replace-selection' : 'insert');
+
       const modelPlaceholder: AiChatMessage = {
         id: modelMsgId,
         role: 'model',
         text: '',
-        preferredApply:
-          selectionSnapshot && options?.preferredApply === 'replace-note'
-            ? 'replace-selection'
-            : options?.preferredApply || (selectionSnapshot ? 'replace-selection' : 'insert'),
+        preferredApply: resolvedPreferredApply,
         selectionUsed: selectionSnapshot,
+        seq: nextSeq + 1,
       };
 
-      const prior = options?.baseMessages ?? messages;
       const historyForApi = [...prior, userMessage]
         .filter((m) => m.text.trim().length > 0 && !m.error)
         .map((m) => ({ role: m.role, text: m.text }));
 
       setMessages([...prior, userMessage, modelPlaceholder]);
       setPromptInput('');
+      setAttachedImage(null);
       if (inputRef.current) {
         inputRef.current.style.height = 'auto';
       }
@@ -765,18 +852,27 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           : undefined;
 
       try {
+        const idToken = await user.getIdToken();
         const res = await fetch('/api/ai/chat', {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
             Accept: 'text/event-stream, application/json',
+            Authorization: `Bearer ${idToken}`,
           },
           signal: controller.signal,
           body: JSON.stringify({
             messages: historyForApi,
             scope,
             reasoning,
+            action: options?.actionLabel,
+            image: pendingImage
+              ? {
+                  data: pendingImage.dataUrl,
+                  mimeType: pendingImage.mimeType,
+                }
+              : null,
             note: activeDocument
               ? {
                   id: activeDocument.id,
@@ -797,14 +893,50 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           let errMessage = `Request failed (${res.status})`;
           if (contentType.includes('application/json')) {
             try {
-              const data = (await res.json()) as { error?: string };
+              const data = (await res.json()) as {
+                error?: string;
+                creditsUsed?: number;
+                creditsLimit?: number;
+                resetsAt?: string;
+                retryAfterSeconds?: number;
+              };
               if (data?.error) errMessage = data.error;
+
+              if (res.status === 402) {
+                const resetsStr = formatResetDate(data.resetsAt);
+                errMessage = `${data.error || 'Credit limit reached.'} Resets ${resetsStr}.`;
+                setQuotaExhaustedNotice({
+                  message: data.error || 'Monthly AI credit limit reached.',
+                  resetsAt: data.resetsAt,
+                });
+                if (
+                  typeof data.creditsUsed === 'number' &&
+                  typeof data.creditsLimit === 'number'
+                ) {
+                  setUsage((prev) => ({
+                    creditsUsed: data.creditsUsed!,
+                    creditsLimit: data.creditsLimit!,
+                    remaining: Math.max(0, data.creditsLimit! - data.creditsUsed!),
+                    resetsAt: data.resetsAt || prev?.resetsAt || '',
+                    actionCosts: prev?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 },
+                    maxInputChars: prev?.maxInputChars ?? 48_000,
+                    maxImageBytes: prev?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
+                  }));
+                }
+              } else if (res.status === 429) {
+                const retryHeader = Number(res.headers.get('Retry-After'));
+                const waitSec =
+                  Number.isFinite(retryHeader) && retryHeader > 0
+                    ? retryHeader
+                    : data.retryAfterSeconds || 15;
+                setRateLimitUntilMs(Date.now() + waitSec * 1000);
+              }
             } catch {
               // Keep HTTP status fallback
             }
           } else if (res.status === 401 || res.status === 403) {
             errMessage =
-              'Session expired or unauthorized. Reload the app to refresh your session and try again.';
+              'Authentication required. Sign in with a verified account and try again.';
           } else if (res.status === 502 || res.status === 503 || res.status === 504) {
             errMessage = 'The server is still starting up. Wait a moment and retry.';
           }
@@ -814,34 +946,18 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           return;
         }
 
-        // Guard against proxy/auth HTML redirects returning 200 OK instead of an SSE stream
         if (!contentType.includes('text/event-stream')) {
-          if (contentType.includes('application/json')) {
-            const data = (await res.json()) as { text?: string; error?: string };
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === modelMsgId
-                  ? {
-                      ...m,
-                      text: data.text || '',
-                      error: data.error || (!data.text ? 'Empty response from assistant.' : undefined),
-                    }
-                  : m
-              )
-            );
-          } else {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === modelMsgId
-                  ? {
-                      ...m,
-                      error:
-                        'Assistant could not connect to the backend. Refresh the page (or reinstall/reload the desktop app) and try again.',
-                    }
-                  : m
-              )
-            );
-          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === modelMsgId
+                ? {
+                    ...m,
+                    error:
+                      'Assistant could not connect to the backend stream. Refresh the page and try again.',
+                  }
+                : m
+            )
+          );
           return;
         }
 
@@ -853,6 +969,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         const decoder = new TextDecoder();
         let buffer = '';
         let receivedText = '';
+        let generatedTitle = '';
         let receivedError: string | null = null;
 
         const processRawEventBlock = (rawBlock: string) => {
@@ -869,9 +986,14 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
           try {
             const evt = JSON.parse(jsonStr) as {
-              type: 'delta' | 'done' | 'error' | 'status';
+              type: 'delta' | 'title' | 'done' | 'error' | 'status' | 'usage';
               text?: string;
+              title?: string;
               message?: string;
+              remaining?: number;
+              limit?: number;
+              creditsUsed?: number;
+              resetsAt?: string;
             };
 
             if (evt.type === 'delta' && evt.text) {
@@ -889,6 +1011,14 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   m.id === modelMsgId ? { ...m, statusNotice: evt.message } : m
                 )
               );
+            } else if (evt.type === 'title' && typeof evt.title === 'string' && evt.title.trim()) {
+              generatedTitle = evt.title.trim();
+            } else if (evt.type === 'done') {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === modelMsgId ? { ...m, statusNotice: undefined } : m
+                )
+              );
             } else if (evt.type === 'error') {
               receivedError = evt.message || 'Assistant failed to respond.';
               setMessages((prev) =>
@@ -898,6 +1028,33 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     : m
                 )
               );
+            } else if (
+              evt.type === 'usage' &&
+              typeof evt.remaining === 'number' &&
+              typeof evt.limit === 'number'
+            ) {
+              const nextCreditsUsed =
+                typeof evt.creditsUsed === 'number'
+                  ? evt.creditsUsed
+                  : Math.max(0, evt.limit - evt.remaining);
+              setUsage((prev) => ({
+                creditsUsed: nextCreditsUsed,
+                creditsLimit: evt.limit!,
+                remaining: evt.remaining!,
+                resetsAt: evt.resetsAt || prev?.resetsAt || '',
+                actionCosts: prev?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 },
+                maxInputChars: prev?.maxInputChars ?? 48_000,
+                maxImageBytes: prev?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
+              }));
+              setUsageError(null);
+              if (evt.remaining === 0) {
+                setQuotaExhaustedNotice({
+                  message: `You've used all ${evt.limit} credits for this month.`,
+                  resetsAt: evt.resetsAt,
+                });
+              } else {
+                setQuotaExhaustedNotice(null);
+              }
             }
           } catch {
             // Ignore malformed SSE frame
@@ -920,7 +1077,6 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           }
         }
 
-        // Flush any remaining decoder bytes / final SSE event without trailing blank line
         buffer += decoder.decode().replace(/\r\n/g, '\n');
         if (buffer.trim()) {
           processRawEventBlock(buffer.trim());
@@ -938,6 +1094,48 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 : m
             )
           );
+          return;
+        }
+
+        // Persist completed turn to Firestore per user
+        if (receivedText.trim() && !receivedError) {
+          const isNewChat = !activeChatId;
+          const chatId = activeChatId || makeChatEntityId('chat');
+          const fallbackTitle = deriveChatTitleFromPrompt(
+            trimmed,
+            options?.actionLabel,
+            activeDocument?.title
+          );
+          const chatTitle = isNewChat
+            ? generatedTitle || fallbackTitle
+            : activeChatTitle || fallbackTitle;
+
+          if (isNewChat) {
+            setActiveChatId(chatId);
+            setActiveChatTitle(chatTitle);
+          }
+
+          void persistAiChatTurn(user.uid, {
+            chatId,
+            isNewChat,
+            chatTitle,
+            docId: activeDocument?.id || '',
+            docTitle: activeDocument?.title || '',
+            totalMessageCount: prior.length + 2,
+            userMessage: {
+              id: userMsgId,
+              text: trimmed,
+              actionLabel: options?.actionLabel,
+              hasImage: Boolean(pendingImage),
+              seq: nextSeq,
+            },
+            modelMessage: {
+              id: modelMsgId,
+              text: receivedText,
+              preferredApply: resolvedPreferredApply as PersistedApplyMode,
+              seq: nextSeq + 1,
+            },
+          });
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
@@ -965,14 +1163,20 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       }
     },
     [
+      activeChatId,
+      activeChatTitle,
       activeDocument,
       activeWorkspace?.name,
+      attachedImage,
       folderNameMap,
       isStreaming,
       messages,
       pinnedSelection,
+      rateLimitUntilMs,
       reasoning,
       scope,
+      showToast,
+      user,
       workspaceDocs,
     ]
   );
@@ -986,26 +1190,70 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     }, 1500);
   };
 
-  const markMessageApplied = (msgId: string, notice: string) => {
+  const recordResponseChange = (
+    msgId: string,
+    notice: string,
+    rollbackDocId?: string,
+    beforeContent?: string
+  ) => {
+    const rollback: MessageRollbackState | undefined =
+      rollbackDocId && beforeContent !== undefined
+        ? {
+            docId: rollbackDocId,
+            beforeContent,
+            label: notice,
+            rolledBack: false,
+          }
+        : undefined;
+
     setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, appliedNotice: notice } : m))
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              appliedNotice: notice,
+              rollback: rollback ?? m.rollback,
+            }
+          : m
+      )
     );
+
+    if (user && activeChatId && rollback) {
+      void persistMessageRollbackSnapshot(user.uid, activeChatId, msgId, {
+        appliedNotice: notice,
+        rollbackDocId: rollback.docId,
+        rollbackBefore: rollback.beforeContent,
+        rollbackLabel: notice,
+      });
+    }
   };
 
   const handleInsertMessage = (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
-    if (!cleaned) return;
+    if (!cleaned || !activeDocument) return;
+    const beforeContent = activeDocument.content;
+    const docId = activeDocument.id;
     onInsertIntoNote(cleaned);
-    markMessageApplied(msg.id, 'Inserted into note');
+    recordResponseChange(msg.id, 'Inserted into note', docId, beforeContent);
+  };
+
+  const handleInsertSnippetForMessage = (msg: AiChatMessage, snippet: string) => {
+    if (!snippet || !activeDocument) return;
+    const beforeContent = activeDocument.content;
+    const docId = activeDocument.id;
+    onInsertIntoNote(snippet);
+    recordResponseChange(msg.id, 'Inserted snippet', docId, beforeContent);
   };
 
   const handleReplaceSelection = (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
-    if (!cleaned) return;
+    if (!cleaned || !activeDocument) return;
+    const beforeContent = activeDocument.content;
+    const docId = activeDocument.id;
     const snap = msg.selectionUsed || pinnedSelection;
     const ok = onReplaceSelectionInNote(cleaned, snap);
     if (ok) {
-      markMessageApplied(msg.id, 'Replaced selection');
+      recordResponseChange(msg.id, 'Replaced selection', docId, beforeContent);
       onClearPinnedSelection();
     } else {
       showToast('Original selection moved — use Insert instead');
@@ -1014,9 +1262,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
   const handleReplaceNote = (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
-    if (!cleaned) return;
+    if (!cleaned || !activeDocument) return;
+    const beforeContent = activeDocument.content;
+    const docId = activeDocument.id;
     onReplaceEntireNote(cleaned);
-    markMessageApplied(msg.id, 'Applied to note');
+    recordResponseChange(msg.id, 'Applied to note', docId, beforeContent);
   };
 
   const handlePrependProps = (msg: AiChatMessage) => {
@@ -1025,500 +1275,978 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       handleInsertMessage(msg);
       return;
     }
+    if (!activeDocument) return;
+    const beforeContent = activeDocument.content;
+    const docId = activeDocument.id;
     onPrependProperties(fm);
-    markMessageApplied(msg.id, 'Properties added');
+    recordResponseChange(msg.id, 'Properties added', docId, beforeContent);
+  };
+
+  const handleRollbackMessage = (msg: AiChatMessage) => {
+    const rb = msg.rollback;
+    if (!rb || rb.rolledBack) return;
+    const targetDoc = documents.find((d) => d.id === rb.docId);
+    if (!targetDoc) {
+      showToast('Original note no longer exists');
+      return;
+    }
+    onRollbackDocumentContent(rb.docId, rb.beforeContent);
+    const nextNotice = `Rolled back (${rb.label.toLowerCase()})`;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msg.id && m.rollback
+          ? {
+              ...m,
+              appliedNotice: nextNotice,
+              rollback: { ...m.rollback, rolledBack: true },
+            }
+          : m
+      )
+    );
+    if (user && activeChatId) {
+      void persistMessageRolledBackState(user.uid, activeChatId, msg.id, nextNotice);
+    }
   };
 
   const handleCreateNoteFromMessage = async (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
     if (!cleaned) return;
-    const fallbackTitle = activeDocument
-      ? `${activeDocument.title} — Draft`
-      : 'Assistant Note';
+    const fallbackTitle = activeDocument ? `${activeDocument.title} — Draft` : 'Assistant Note';
     const title = deriveNoteTitleFromMarkdown(cleaned, fallbackTitle);
     await createDocument(title, activeDocument?.folderId || '', `${cleaned}\n`);
-    markMessageApplied(msg.id, `Created "${title}"`);
+    recordResponseChange(msg.id, `Created "${title}"`);
   };
 
   const lastMessage = messages[messages.length - 1];
   const showFollowUps =
+    isVerifiedUser &&
+    paneView === 'chat' &&
     !isStreaming &&
     lastMessage?.role === 'model' &&
     lastMessage.text.trim().length > 0 &&
     !lastMessage.error;
 
+  const usagePct = usage
+    ? Math.min(100, Math.max(0, Math.round((usage.remaining / Math.max(1, usage.creditsLimit)) * 100)))
+    : 100;
+
+  const usageToneClass = !usage
+    ? 'bg-[var(--folio-accent)]'
+    : usage.remaining === 0
+      ? 'bg-rose-500'
+      : usagePct <= 20
+        ? 'bg-amber-500'
+        : 'bg-[var(--folio-accent)]';
+
   const paneBody = (
-    <div className="flex flex-col h-full bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#16181D] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] border-l border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932]">
-      {/* Header */}
-      <div className="px-3.5 py-2.5 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] flex items-center justify-between gap-2 shrink-0">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <Sparkles className="w-4 h-4 text-[var(--folio-accent)] shrink-0" />
-            <h2 className="text-sm font-semibold tracking-tight truncate">Assistant</h2>
+    <div className="flex flex-col h-full bg-[#F5F5F3] sepia:bg-[#EFE8D9] dark:bg-[#13151A] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] border-l border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#242730]">
+      {/* Refined Header */}
+      <div className="px-3.5 py-2.5 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#242730] flex items-center justify-between gap-2 shrink-0 bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#16181F]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] flex items-center justify-center shrink-0">
+            <AiAssistantIcon className="w-4 h-4" />
           </div>
-          <div className="text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] truncate tabular-nums">
-            {activeDocument ? (
-              <>
-                <span>{activeDocument.title}</span>
-                <span aria-hidden="true"> · </span>
-                <span>{activeWordCount} words</span>
-              </>
-            ) : (
-              <span>No note open</span>
-            )}
+          <div className="min-w-0">
+            <h2 className="text-[13.5px] font-semibold tracking-tight truncate leading-tight">
+              {paneView === 'history' ? 'Chat History' : 'Nabla Assistant'}
+            </h2>
+            <div className="text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] truncate tabular-nums">
+              {paneView === 'history' ? (
+                <span>
+                  {savedChats.length} saved {savedChats.length === 1 ? 'conversation' : 'conversations'}
+                </span>
+              ) : activeDocument ? (
+                <>
+                  <span>{activeDocument.title}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>{activeWordCount} words</span>
+                </>
+              ) : (
+                <span>No note open</span>
+              )}
+            </div>
           </div>
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
-          {messages.length > 0 && (
+          {isVerifiedUser && (
             <>
               <button
                 type="button"
-                onClick={() => setShowActionsBar((v) => !v)}
-                aria-label="Toggle quick actions"
-                title="Quick actions"
-                className={`min-w-[36px] min-h-[36px] px-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
-                  showActionsBar
+                onClick={() => setPaneView((v) => (v === 'history' ? 'chat' : 'history'))}
+                aria-label={paneView === 'history' ? 'Back to current chat' : 'Previous chats'}
+                title={paneView === 'history' ? 'Back to chat' : 'Previous chats'}
+                className={`min-w-[34px] min-h-[34px] px-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  paneView === 'history'
                     ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)]'
                     : 'text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
                 }`}
               >
-                <Wand2 className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Actions</span>
+                {paneView === 'history' ? (
+                  <ArrowLeft className="w-4 h-4" />
+                ) : (
+                  <History className="w-4 h-4" />
+                )}
               </button>
+
+              {paneView === 'chat' && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowActionsBar((v) => !v)}
+                  aria-label="Toggle quick actions"
+                  title="Quick note actions"
+                  className={`min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                    showActionsBar
+                      ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)]'
+                      : 'text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => {
-                  stopGeneration();
-                  setMessages([]);
-                }}
-                aria-label="Clear conversation"
-                title="New conversation"
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-all cursor-pointer"
+                onClick={startNewChat}
+                aria-label="New conversation"
+                title="New chat"
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <SquarePen className="w-4 h-4" />
               </button>
             </>
           )}
+
           <button
             type="button"
             onClick={onClose}
             aria-label="Close assistant pane"
             title="Close assistant"
-            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
+            className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Scope & Reasoning Controls */}
-      <div className="px-3.5 py-2 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] space-y-2 shrink-0">
-        <div className="flex items-center justify-between gap-2">
-          <div
-            role="group"
-            aria-label="Context scope"
-            className="flex items-center p-0.5 rounded-lg bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.06] min-w-0"
-          >
-            {(
-              [
-                { id: 'note', label: 'Note' },
-                { id: 'selection', label: 'Selection', disabled: !pinnedSelection?.text.trim() },
-                { id: 'workspace', label: 'Workspace' },
-              ] as Array<{ id: AiContextScope; label: string; disabled?: boolean }>
-            ).map((opt) => {
-              const isActive = scope === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  disabled={opt.disabled}
-                  onClick={() => setScope(opt.id)}
-                  className={`px-2.5 py-1 text-[11.5px] font-medium rounded-md transition-all whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
-                    isActive
-                      ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] text-[#111111] sepia:text-[#2C2218] dark:text-white shadow-xs'
-                      : 'text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div
-            role="group"
-            aria-label="Thinking depth"
-            className="flex items-center p-0.5 rounded-lg bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.06] shrink-0"
-          >
-            {(
-              [
-                { id: 'quick', label: 'Quick' },
-                { id: 'deep', label: 'Deep' },
-              ] as Array<{ id: AiReasoningMode; label: string }>
-            ).map((opt) => {
-              const isActive = reasoning === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setReasoning(opt.id)}
-                  className={`px-2 py-1 text-[11.5px] font-medium rounded-md transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                    isActive
-                      ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] text-[var(--folio-accent-fg)] shadow-xs'
-                      : 'text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Pinned Selection Preview */}
-        {pinnedSelection?.text.trim() && (
-          <div className="flex items-start justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932]">
-            <div className="min-w-0 flex-1">
-              <div className="text-[11px] font-medium text-[var(--folio-accent-fg)] tabular-nums">
-                Selected text · {selectionWordCount} words
-              </div>
-              <p className="text-xs text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] line-clamp-2 mt-0.5">
-                {pinnedSelection.text}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={onClearPinnedSelection}
-              aria-label="Clear selection scope"
-              className="p-1 rounded-md text-[#737373] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Scrollable Conversation / Capabilities Area */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3">
-        {(messages.length === 0 || showActionsBar) && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
-                {scope === 'selection'
-                  ? 'Actions on selection'
-                  : scope === 'workspace'
-                    ? `Actions across ${workspaceDocs.length} notes`
-                    : 'Note actions'}
-              </span>
-              {messages.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowActionsBar(false)}
-                  className="text-xs text-[#737373] hover:text-[#111111] dark:hover:text-white cursor-pointer"
-                >
-                  Hide
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 gap-1.5">
-              {QUICK_CAPABILITIES.filter((cap) =>
-                cap.id === 'properties' ? activeDocument !== null : true
-              ).map((cap) => (
-                <button
-                  key={cap.id}
-                  type="button"
-                  disabled={!activeDocument || isStreaming}
-                  onClick={() =>
-                    void sendPrompt(cap.prompt, {
-                      actionLabel: cap.label,
-                      preferredApply: cap.preferredApply,
-                    })
+      {/* Live Usage Meter Bar (unboxed tabular-nums strip for verified users) */}
+      {isVerifiedUser && (
+        <div className="px-3.5 py-2 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#242730] bg-[#FAFAFA]/75 sepia:bg-[#F5EFE2]/75 dark:bg-[#16181F]/70 shrink-0 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
+            {usage ? (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className={
+                    usage.remaining === 0
+                      ? 'text-rose-600 dark:text-rose-400 font-medium'
+                      : usagePct <= 20
+                        ? 'text-amber-700 dark:text-amber-400 font-medium'
+                        : 'text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]'
                   }
-                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] hover:bg-[#FAFAFA] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#242832] border border-[#E5E5E2]/80 sepia:border-[#DFD5C1]/80 dark:border-[#262932] text-left flex items-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
                 >
-                  <span className="w-8 h-8 rounded-lg bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] flex items-center justify-center shrink-0">
-                    {cap.icon}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs font-semibold text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] truncate">
-                      {cap.label}
-                    </span>
-                    <span className="block text-[11.5px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] truncate">
-                      {cap.description}
-                    </span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {messages.map((msg, idx) => {
-          if (msg.role === 'user') {
-            return (
-              <div key={msg.id} className="flex justify-end">
-                <div className="max-w-[90%] rounded-2xl rounded-br-md px-3.5 py-2 bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#262932] text-white dark:text-[#EDEDEC] text-[13px] leading-relaxed">
-                  {msg.actionLabel ? (
-                    <div className="flex items-center gap-1.5 font-medium">
-                      <Sparkles className="w-3.5 h-3.5 opacity-80 shrink-0" />
-                      <span>{msg.actionLabel}</span>
-                    </div>
-                  ) : (
-                    <span className="whitespace-pre-wrap">{msg.text}</span>
-                  )}
-                </div>
+                  {usage.remaining} / {usage.creditsLimit} credits left
+                </span>
               </div>
-            );
-          }
+            ) : usageError ? (
+              <span className="text-amber-700 dark:text-amber-400 truncate" title={usageError}>
+                Usage sync unavailable
+              </span>
+            ) : (
+              <span className="text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+                Loading credits…
+              </span>
+            )}
 
-          const isLastModel = idx === messages.length - 1;
-          const isActivelyStreamingThis = isStreaming && isLastModel;
-          const hasText = msg.text.trim().length > 0;
-          const hasYamlProperties = Boolean(extractYamlFrontmatter(msg.text));
-          const hadSelection = Boolean(
-            msg.selectionUsed?.text.trim() &&
-              msg.selectionUsed.docId === activeDocument?.id
-          );
-
-          return (
-            <div
-              key={msg.id}
-              className="rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] border border-[#E5E5E2]/80 sepia:border-[#DFD5C1]/80 dark:border-[#262932] p-3.5 space-y-2.5"
+            <span
+              className="text-[10.5px] font-mono text-[#737373] sepia:text-[#6E5D4B] dark:text-[#71717A] shrink-0"
+              title="Server credit costs: Chat = 1, Deep reasoning = 3, Vision (image) = 5"
             >
-              {hasText ? (
-                <AiMarkdownMessage
-                  markdown={msg.text}
-                  inlinePlugins={inlinePlugins}
-                  blockPlugins={blockPlugins}
-                  canInsert={canModifyActiveNote && !isActivelyStreamingThis}
-                  onWikiLinkClick={(target) => void openWikiLink(target)}
-                  onInsertSnippet={(snippet) => {
-                    onInsertIntoNote(snippet);
-                  }}
-                  onCopySnippet={(snippet) => {
-                    void navigator.clipboard?.writeText(snippet);
-                    showToast('Snippet copied');
-                  }}
-                />
-              ) : isActivelyStreamingThis ? (
-                <div className="flex items-center gap-2 text-xs text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] py-1">
-                  <span>{msg.statusNotice || 'Thinking through your notes…'}</span>
-                </div>
-              ) : null}
-
-              {msg.error && (
-                <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 space-y-1.5">
-                  <p>{msg.error}</p>
-                  {idx > 0 && messages[idx - 1]?.role === 'user' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const prevUser = messages[idx - 1];
-                        void sendPrompt(prevUser.text, {
-                          actionLabel: prevUser.actionLabel,
-                          preferredApply: msg.preferredApply,
-                          baseMessages: messages.slice(0, idx - 1),
-                        });
-                      }}
-                      className="inline-flex items-center gap-1 font-medium underline underline-offset-2 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Retry</span>
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Direct Note Interaction Bar */}
-              {!isActivelyStreamingThis && hasText && (
-                <div className="pt-2 border-t border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262932]/70 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {canModifyActiveNote && hadSelection && (
-                      <button
-                        type="button"
-                        onClick={() => handleReplaceSelection(msg)}
-                        className="min-h-[32px] px-2.5 rounded-lg bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                      >
-                        <Replace className="w-3.5 h-3.5" />
-                        <span>Replace Selection</span>
-                      </button>
-                    )}
-
-                    {canModifyActiveNote &&
-                      msg.preferredApply === 'prepend-properties' &&
-                      hasYamlProperties && (
-                        <button
-                          type="button"
-                          onClick={() => handlePrependProps(msg)}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                        >
-                          <SlidersHorizontal className="w-3.5 h-3.5" />
-                          <span>Apply Properties</span>
-                        </button>
-                      )}
-
-                    {canModifyActiveNote && (
-                      <button
-                        type="button"
-                        onClick={() => handleInsertMessage(msg)}
-                        className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                          !hadSelection && msg.preferredApply === 'insert'
-                            ? 'bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white'
-                            : 'bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]'
-                        }`}
-                      >
-                        <FileText className="w-3.5 h-3.5" />
-                        <span>Insert</span>
-                      </button>
-                    )}
-
-                    {canModifyActiveNote && !hadSelection && (
-                      <button
-                        type="button"
-                        onClick={() => handleReplaceNote(msg)}
-                        className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                          msg.preferredApply === 'replace-note'
-                            ? 'bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white'
-                            : 'bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]'
-                        }`}
-                      >
-                        <Replace className="w-3.5 h-3.5" />
-                        <span>Replace Note</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => void handleCreateNoteFromMessage(msg)}
-                      className="min-h-[32px] px-2.5 rounded-lg bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                    >
-                      <FilePlus2 className="w-3.5 h-3.5" />
-                      <span>New Note</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleCopyText(msg.id, msg.text)}
-                      className="min-h-[32px] px-2.5 rounded-lg bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                    >
-                      {copiedId === msg.id ? (
-                        <Check className="w-3.5 h-3.5 text-[var(--folio-accent)]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                      <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  </div>
-
-                  {msg.appliedNotice && (
-                    <div className="flex items-center justify-between text-[11.5px] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
-                      <span>{msg.appliedNotice}</span>
-                      {canUndo && (
-                        <button
-                          type="button"
-                          onClick={onUndoLastEdit}
-                          className="inline-flex items-center gap-1 font-medium text-[var(--folio-accent-fg)] hover:underline cursor-pointer"
-                        >
-                          <Undo2 className="w-3 h-3" />
-                          <span>Undo</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        {/* Quick Follow-Up Suggestions */}
-        {showFollowUps && (
-          <div className="flex flex-wrap gap-1.5 pt-0.5">
-            {FOLLOW_UP_PROMPTS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() =>
-                  void sendPrompt(item.prompt, {
-                    actionLabel: item.label,
-                    preferredApply: lastMessage.preferredApply,
-                  })
-                }
-                className="min-h-[30px] px-2.5 rounded-lg border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] hover:border-[var(--folio-accent)]/50 text-xs font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {item.label}
-              </button>
-            ))}
+              Chat 1 · Deep 3 · Img 5
+            </span>
           </div>
-        )}
 
-        <div ref={scrollEndRef} />
-      </div>
+          {usage && (
+            <div className="h-[2px] w-full rounded-full bg-black/[0.07] sepia:bg-[#DDD2BE] dark:bg-white/[0.08] overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${usageToneClass}`}
+                style={{ width: `${usagePct}%` }}
+              />
+            </div>
+          )}
 
-      {/* Bottom Prompt Composer */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void sendPrompt(promptInput);
-        }}
-        className="p-3 border-t border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#16181D] shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
-      >
-        <div className="flex items-end gap-2 rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] focus-within:border-[var(--folio-accent)] p-1.5 pl-3 transition-colors">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            value={promptInput}
-            onChange={(e) => {
-              setPromptInput(e.target.value);
-              e.target.style.height = 'auto';
-              e.target.style.height = `${Math.min(128, e.target.scrollHeight)}px`;
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                if (!isStreaming && promptInput.trim()) {
-                  void sendPrompt(promptInput);
-                }
-              }
-            }}
-            placeholder={
-              scope === 'selection' && pinnedSelection?.text.trim()
-                ? 'Ask or edit selection…'
-                : scope === 'workspace'
-                  ? `Ask across ${activeWorkspace?.name || 'workspace'}…`
-                  : activeDocument
-                    ? `Ask about "${activeDocument.title}"…`
-                    : 'Ask NablaMD Assistant…'
-            }
-            aria-label="Prompt NablaMD Assistant"
-            className="flex-1 min-w-0 max-h-32 py-2 bg-transparent text-sm text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#A3A3A3] sepia:placeholder:text-[#8A7763] dark:placeholder:text-[#71717A] resize-none focus:outline-none leading-snug"
-          />
+          {quotaExhaustedNotice && (
+            <div className="pt-1 flex items-start gap-2 text-[11.5px] text-rose-700 dark:text-rose-300">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <div className="leading-snug">
+                <span className="font-medium">{quotaExhaustedNotice.message}</span>{' '}
+                <span>Resets on {formatResetDate(quotaExhaustedNotice.resetsAt)} (UTC).</span>
+              </div>
+            </div>
+          )}
 
-          {isStreaming ? (
-            <button
-              type="button"
-              onClick={stopGeneration}
-              aria-label="Stop generating"
-              title="Stop"
-              className="w-10 h-10 rounded-xl bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#EDEDEC] text-white dark:text-[#0E0F12] flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer"
-            >
-              <Square className="w-3.5 h-3.5 fill-current" />
-            </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={!promptInput.trim()}
-              aria-label="Send prompt"
-              title="Send (Enter)"
-              className="w-10 h-10 rounded-xl bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] disabled:opacity-35 disabled:pointer-events-none text-white flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer"
-            >
-              <ArrowUp className="w-4 h-4 stroke-[2.5]" />
-            </button>
+          {usageError && !quotaExhaustedNotice && (
+            <div className="pt-0.5 flex items-start justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-400">
+              <span className="leading-snug">{usageError}</span>
+              <button
+                type="button"
+                onClick={() => void fetchUsageSummary()}
+                className="shrink-0 underline underline-offset-2 cursor-pointer font-medium"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {rateLimitRemainingSec > 0 && (
+            <div className="pt-0.5 flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-400 tabular-nums">
+              <Clock className="w-3 h-3 shrink-0" />
+              <span>Rate limit reached — ready again in {rateLimitRemainingSec}s.</span>
+            </div>
           )}
         </div>
-      </form>
+      )}
+
+      {/* Body Area: Auth Gate OR History View OR Active Chat */}
+      {!authReady ? (
+        <div className="flex-1 flex items-center justify-center p-6 text-xs text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+          Checking account session…
+        </div>
+      ) : !user ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] flex items-center justify-center mb-4">
+            <Lock className="w-5 h-5" />
+          </div>
+          <h3 className="text-[15px] font-semibold tracking-tight mb-1.5">
+            Sign in to use Nabla Assistant
+          </h3>
+          <p className="text-xs text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] max-w-[260px] leading-relaxed mb-5">
+            Assistant chats sync privately to your account with per-response rollback and monthly credit allowances.
+          </p>
+          <button
+            type="button"
+            disabled={isSigningIn}
+            onClick={async () => {
+              setIsSigningIn(true);
+              try {
+                await signInWithGoogle();
+              } finally {
+                setIsSigningIn(false);
+              }
+            }}
+            className="min-h-[42px] px-4 rounded-xl bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-2 transition-all active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+          >
+            <AiAssistantIcon className="w-4 h-4" />
+            <span>{isSigningIn ? 'Signing in…' : 'Sign in with Google'}</span>
+          </button>
+        </div>
+      ) : !user.emailVerified ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/12 text-amber-600 dark:text-amber-400 flex items-center justify-center mb-4">
+            <MailCheck className="w-5 h-5" />
+          </div>
+          <h3 className="text-[15px] font-semibold tracking-tight mb-1.5">
+            Verify your email address
+          </h3>
+          <p className="text-xs text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] max-w-[270px] leading-relaxed mb-5">
+            Nabla Assistant requires a verified email address ({user.email || 'your account'}). Verify your email and refresh below.
+          </p>
+          <button
+            type="button"
+            disabled={isRefreshingVerify}
+            onClick={async () => {
+              setIsRefreshingVerify(true);
+              try {
+                await user.reload();
+                if (user.emailVerified) {
+                  void fetchUsageSummary();
+                } else {
+                  showToast('Email is not verified yet');
+                }
+              } finally {
+                setIsRefreshingVerify(false);
+              }
+            }}
+            className="min-h-[40px] px-4 rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#2B2F3A] bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] text-xs font-medium inline-flex items-center gap-1.5 hover:bg-[#FAFAFA] dark:hover:bg-[#232733] cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingVerify ? 'animate-spin' : ''}`} />
+            <span>Check verification status</span>
+          </button>
+        </div>
+      ) : paneView === 'history' ? (
+        <div className="flex-1 flex flex-col min-h-0">
+          <div className="p-3 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#242730] space-y-2 shrink-0">
+            <button
+              type="button"
+              onClick={startNewChat}
+              className="w-full min-h-[38px] px-3 rounded-xl bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <SquarePen className="w-3.5 h-3.5" />
+              <span>Start New Chat</span>
+            </button>
+
+            {savedChats.length > 3 && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[#737373] dark:text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Filter past chats…"
+                  aria-label="Filter past chats"
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#2A2E39] text-xs focus:outline-none focus:border-[var(--folio-accent)]"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+            {filteredChats.length === 0 ? (
+              <div className="py-12 px-4 text-center space-y-2">
+                <History className="w-6 h-6 mx-auto text-[#A3A3A3] sepia:text-[#8A7763] dark:text-[#52525B]" />
+                <p className="text-xs font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+                  {savedChats.length === 0
+                    ? 'No saved conversations yet'
+                    : 'No matching conversations'}
+                </p>
+                <p className="text-[11.5px] text-[#737373] sepia:text-[#8A7763] dark:text-[#71717A]">
+                  {savedChats.length === 0
+                    ? 'Your chats are saved automatically as you talk with Nabla Assistant.'
+                    : 'Try a different search term.'}
+                </p>
+              </div>
+            ) : (
+              filteredChats.map((chat) => {
+                const isActive = chat.id === activeChatId;
+                const isEditing = editingChatId === chat.id;
+                const isLoadingThis = loadingChatId === chat.id;
+                const isMenuOpen = chatMenuState?.chat.id === chat.id;
+
+                return (
+                  <div
+                    key={chat.id}
+                    className={`group rounded-xl border transition-colors ${
+                      isActive
+                        ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] border-[var(--folio-accent)]/50'
+                        : 'bg-white/75 sepia:bg-[#FAF5EB]/75 dark:bg-[#191C23]/80 border-[#E5E5E2]/80 sepia:border-[#DFD5C1]/80 dark:border-[#242730] hover:bg-white sepia:hover:bg-[#FAF5EB] dark:hover:bg-[#1C1F27]'
+                    }`}
+                  >
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleCommitRenameChat(chat.id);
+                        }}
+                        className="p-2 flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingChatTitle}
+                          onChange={(e) => setEditingChatTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') setEditingChatId(null);
+                          }}
+                          className="flex-1 min-w-0 h-7 px-2 rounded-md bg-[#FAFAFA] dark:bg-[#111318] border border-[var(--folio-accent)] text-xs focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save chat title"
+                          className="p-1.5 rounded-md bg-[var(--folio-accent)] text-white cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isLoadingThis}
+                          onClick={() => void handleOpenSavedChat(chat)}
+                          className="flex-1 min-w-0 px-3 py-2.5 text-left cursor-pointer"
+                        >
+                          <div className="text-[12.5px] font-medium text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] truncate leading-snug">
+                            {isLoadingThis ? 'Opening…' : chat.title}
+                          </div>
+                          <div className="text-[11px] text-[#737373] sepia:text-[#8A7763] dark:text-[#71717A] tabular-nums mt-0.5">
+                            {formatLastDate(chat.updatedAt)}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-label={`Actions for ${chat.title}`}
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
+                          title="Conversation options"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const anchor = e.currentTarget;
+                            setChatMenuState((cur) =>
+                              cur?.chat.id === chat.id ? null : { chat, anchorEl: anchor }
+                            );
+                          }}
+                          className={`mr-2 w-7 h-7 rounded-lg flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                            isMenuOpen
+                              ? 'bg-black/[0.08] sepia:bg-[#E4DAC6] dark:bg-white/[0.12] text-[#111111] sepia:text-[#2C2218] dark:text-white'
+                              : 'text-[#737373] sepia:text-[#8A7763] dark:text-[#71717A] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
+                          }`}
+                        >
+                          <MoreHorizontal className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Scrollable Conversation / Capabilities Area */}
+          <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-3.5">
+            {(messages.length === 0 || showActionsBar) && (
+              <div className="space-y-2.5">
+                {messages.length === 0 && savedChats.length > 0 && (
+                  <div className="flex items-center justify-between pb-1">
+                    <span className="text-[11.5px] font-medium text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
+                      Recent conversation
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPaneView('history')}
+                      className="text-[11.5px] font-medium text-[var(--folio-accent-fg)] hover:underline cursor-pointer"
+                    >
+                      View all ({savedChats.length})
+                    </button>
+                  </div>
+                )}
+
+                {messages.length === 0 && savedChats.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenSavedChat(savedChats[0])}
+                    className="w-full px-3 py-2 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262A35] hover:border-[var(--folio-accent)]/40 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium truncate">{savedChats[0].title}</div>
+                      <div className="text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] truncate tabular-nums">
+                        Resume · {formatRelativeTime(savedChats[0].updatedAt)}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-3.5 h-3.5 text-[#737373] shrink-0" />
+                  </button>
+                )}
+
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-[11.5px] font-medium text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
+                    {scope === 'selection'
+                      ? 'Actions on selection'
+                      : scope === 'workspace'
+                        ? `Actions across ${workspaceDocs.length} notes`
+                        : 'Quick actions'}
+                  </span>
+                  {messages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowActionsBar(false)}
+                      className="text-[11.5px] text-[#737373] hover:text-[#111111] dark:hover:text-white cursor-pointer"
+                    >
+                      Hide
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  {QUICK_CAPABILITIES.filter((cap) =>
+                    cap.id === 'properties' ? activeDocument !== null : true
+                  ).map((cap) => (
+                    <button
+                      key={cap.id}
+                      type="button"
+                      disabled={!activeDocument || isStreaming}
+                      onClick={() =>
+                        void sendPrompt(cap.prompt, {
+                          actionLabel: cap.label,
+                          preferredApply: cap.preferredApply,
+                        })
+                      }
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] hover:bg-[#FAFAFA] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#222631] border border-[#E5E5E2]/80 sepia:border-[#DFD5C1]/80 dark:border-[#262A35] text-left flex items-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
+                    >
+                      <span className="w-7 h-7 rounded-lg bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] flex items-center justify-center shrink-0">
+                        {cap.icon}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-semibold text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] truncate">
+                          {cap.label}
+                        </span>
+                        <span className="block text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] truncate">
+                          {cap.description}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map((msg, idx) => {
+              if (msg.role === 'user') {
+                return (
+                  <div key={msg.id} className="flex justify-end">
+                    <div className="max-w-[88%] rounded-2xl rounded-br-md px-3.5 py-2.5 bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#262B37] text-white dark:text-[#F4F4F5] text-[13px] leading-relaxed space-y-1.5">
+                      {msg.imagePreviewUrl ? (
+                        <img
+                          src={msg.imagePreviewUrl}
+                          alt="Attached reference"
+                          className="max-h-36 rounded-lg object-cover border border-white/15"
+                        />
+                      ) : msg.hasImage ? (
+                        <div className="flex items-center gap-1.5 text-[11px] opacity-80">
+                          <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                          <span>Image attached</span>
+                        </div>
+                      ) : null}
+
+                      {msg.actionLabel ? (
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <CornerDownRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                          <span>{msg.actionLabel}</span>
+                        </div>
+                      ) : (
+                        <span className="whitespace-pre-wrap">{msg.text}</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              const isLastModel = idx === messages.length - 1;
+              const isActivelyStreamingThis = isStreaming && isLastModel;
+              const hasText = msg.text.trim().length > 0;
+              const hasYamlProperties = Boolean(extractYamlFrontmatter(msg.text));
+              const hadSelection = Boolean(
+                msg.selectionUsed?.text.trim() && msg.selectionUsed.docId === activeDocument?.id
+              );
+
+              return (
+                <div
+                  key={msg.id}
+                  className="rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1B1E26] border border-[#E5E5E2]/85 sepia:border-[#DFD5C1]/85 dark:border-[#262A35] p-3.5 space-y-2.5"
+                >
+                  {hasText ? (
+                    <AiMarkdownMessage
+                      markdown={msg.text}
+                      inlinePlugins={inlinePlugins}
+                      blockPlugins={blockPlugins}
+                      canInsert={canModifyActiveNote && !isActivelyStreamingThis}
+                      onWikiLinkClick={(target) => void openWikiLink(target)}
+                      onInsertSnippet={(snippet) => handleInsertSnippetForMessage(msg, snippet)}
+                      onCopySnippet={(snippet) => {
+                        void navigator.clipboard?.writeText(snippet);
+                        showToast('Snippet copied');
+                      }}
+                    />
+                  ) : isActivelyStreamingThis ? (
+                    <div className="flex items-center gap-2 text-xs text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] py-1">
+                      <span>{msg.statusNotice || 'Working through your notes…'}</span>
+                    </div>
+                  ) : null}
+
+                  {msg.error && (
+                    <div className="rounded-xl bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900/50 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 space-y-1.5">
+                      <p>{msg.error}</p>
+                      {idx > 0 && messages[idx - 1]?.role === 'user' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const prevUser = messages[idx - 1];
+                            void sendPrompt(prevUser.text, {
+                              actionLabel: prevUser.actionLabel,
+                              preferredApply: msg.preferredApply,
+                              baseMessages: messages.slice(0, idx - 1),
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 font-medium underline underline-offset-2 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Direct Note Interaction & Per-Response Rollback Bar */}
+                  {!isActivelyStreamingThis && hasText && (
+                    <div className="pt-2.5 border-t border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35]/80 space-y-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {canModifyActiveNote && hadSelection && (
+                          <button
+                            type="button"
+                            onClick={() => handleReplaceSelection(msg)}
+                            className="min-h-[30px] px-2.5 rounded-lg bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                          >
+                            <Replace className="w-3.5 h-3.5" />
+                            <span>Replace Selection</span>
+                          </button>
+                        )}
+
+                        {canModifyActiveNote &&
+                          msg.preferredApply === 'prepend-properties' &&
+                          hasYamlProperties && (
+                            <button
+                              type="button"
+                              onClick={() => handlePrependProps(msg)}
+                              className="min-h-[30px] px-2.5 rounded-lg bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                              <span>Apply Properties</span>
+                            </button>
+                          )}
+
+                        {canModifyActiveNote && (
+                          <button
+                            type="button"
+                            onClick={() => handleInsertMessage(msg)}
+                            className={`min-h-[30px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                              !hadSelection && msg.preferredApply === 'insert'
+                                ? 'bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white'
+                                : 'bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]'
+                            }`}
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            <span>Insert</span>
+                          </button>
+                        )}
+
+                        {canModifyActiveNote && !hadSelection && (
+                          <button
+                            type="button"
+                            onClick={() => handleReplaceNote(msg)}
+                            className={`min-h-[30px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                              msg.preferredApply === 'replace-note'
+                                ? 'bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] text-white'
+                                : 'bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]'
+                            }`}
+                          >
+                            <Replace className="w-3.5 h-3.5" />
+                            <span>Replace Note</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateNoteFromMessage(msg)}
+                          className="min-h-[30px] px-2.5 rounded-lg bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                        >
+                          <FilePlus2 className="w-3.5 h-3.5" />
+                          <span>New Note</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(msg.id, msg.text)}
+                          className="min-h-[30px] px-2.5 rounded-lg bg-black/[0.045] sepia:bg-[#E4DAC6] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                        >
+                          {copiedId === msg.id ? (
+                            <Check className="w-3.5 h-3.5 text-[var(--folio-accent)]" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+
+                      {(msg.appliedNotice || msg.rollback) && (
+                        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
+                          <span className="truncate">{msg.appliedNotice}</span>
+                          {msg.rollback && !msg.rollback.rolledBack && editorMode !== 'read' && (
+                            <button
+                              type="button"
+                              onClick={() => handleRollbackMessage(msg)}
+                              className="inline-flex items-center gap-1 font-medium text-[var(--folio-accent-fg)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Rollback</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Follow-up Suggestions */}
+            {showFollowUps && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {FOLLOW_UP_PROMPTS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() =>
+                      void sendPrompt(item.prompt, {
+                        actionLabel: item.label,
+                        preferredApply: lastMessage.preferredApply,
+                      })
+                    }
+                    className="min-h-[28px] px-2.5 rounded-lg border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262A35] bg-white sepia:bg-[#FAF5EB] dark:bg-[#1B1E26] hover:border-[var(--folio-accent)]/50 text-xs font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#111111] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div ref={scrollEndRef} />
+          </div>
+
+          {/* Grounded Unified Composer Dock */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendPrompt(promptInput);
+            }}
+            className="p-3 border-t border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#242730] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#16181F] shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          >
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={handlePickImageFile}
+            />
+
+            <div className="rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] border border-[#D8D8D4] sepia:border-[#D4C7AE] dark:border-[#2D313D] focus-within:border-[var(--folio-accent)] focus-within:ring-2 focus-within:ring-[var(--folio-accent-soft)] transition-all overflow-hidden">
+              {/* Pinned Selection & Attached Image Context Strip inside Composer */}
+              {(pinnedSelection?.text.trim() || attachedImage) && (
+                <div className="px-3 pt-2.5 pb-1.5 border-b border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35] space-y-1.5">
+                  {pinnedSelection?.text.trim() && (
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-medium text-[var(--folio-accent-fg)] tabular-nums">
+                          Selection · {selectionWordCount} words
+                        </div>
+                        <p className="text-[11.5px] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] line-clamp-1">
+                          {pinnedSelection.text}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onClearPinnedSelection}
+                        aria-label="Clear selection scope"
+                        className="p-1 rounded-md text-[#737373] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {attachedImage && (
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <img
+                          src={attachedImage.dataUrl}
+                          alt={attachedImage.name}
+                          className="w-8 h-8 rounded-lg object-cover border border-[#E5E5E2] dark:border-[#2D313D] shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium truncate">{attachedImage.name}</div>
+                          <div className="text-[10.5px] text-[#737373] dark:text-[#9CA3AF] tabular-nums">
+                            Vision · {usage?.actionCosts.vision ?? 5} credits
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAttachedImage(null)}
+                        aria-label="Remove attached image"
+                        className="p-1 rounded-md text-[#737373] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Auto-Growing Textarea */}
+              <div className="px-3 pt-2.5 pb-1">
+                <textarea
+                  ref={inputRef}
+                  rows={2}
+                  value={promptInput}
+                  onChange={(e) => {
+                    setPromptInput(e.target.value);
+                    e.target.style.height = 'auto';
+                    e.target.style.height = `${Math.min(144, Math.max(44, e.target.scrollHeight))}px`;
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      if (!isStreaming && promptInput.trim()) {
+                        void sendPrompt(promptInput);
+                      }
+                    }
+                  }}
+                  placeholder={
+                    scope === 'selection' && pinnedSelection?.text.trim()
+                      ? 'Ask or edit the selected text…'
+                      : scope === 'workspace'
+                        ? `Ask across ${activeWorkspace?.name || 'workspace'}…`
+                        : activeDocument
+                          ? `Ask about "${activeDocument.title}"…`
+                          : 'Ask Nabla Assistant…'
+                  }
+                  aria-label="Prompt Nabla Assistant"
+                  className="w-full min-h-[44px] max-h-36 bg-transparent text-[13.5px] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#9A9A96] sepia:placeholder:text-[#8A7763] dark:placeholder:text-[#6B7280] resize-none focus:outline-none leading-[1.45]"
+                />
+              </div>
+
+              {/* Composer Bottom Controls Row */}
+              <div className="px-2 pb-2 pt-1 flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                  {/* Compact Scope Switcher */}
+                  <div
+                    role="group"
+                    aria-label="Context scope"
+                    className="flex items-center p-0.5 rounded-lg bg-black/[0.045] sepia:bg-[#E7DEC9] dark:bg-white/[0.06]"
+                  >
+                    {(
+                      [
+                        { id: 'note', label: 'Note' },
+                        { id: 'selection', label: 'Sel', disabled: !pinnedSelection?.text.trim() },
+                        { id: 'workspace', label: 'All' },
+                      ] as Array<{ id: AiContextScope; label: string; disabled?: boolean }>
+                    ).map((opt) => {
+                      const isActive = scope === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={opt.disabled}
+                          title={
+                            opt.id === 'note'
+                              ? 'Active note context'
+                              : opt.id === 'selection'
+                                ? 'Pinned selection context'
+                                : 'Entire workspace context'
+                          }
+                          onClick={() => setScope(opt.id)}
+                          className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                            isActive
+                              ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#282C38] text-[#111111] sepia:text-[#2C2218] dark:text-white shadow-2xs'
+                              : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Depth Toggle (Quick vs Deep) */}
+                  <button
+                    type="button"
+                    onClick={() => setReasoning((r) => (r === 'quick' ? 'deep' : 'quick'))}
+                    title={
+                      reasoning === 'deep'
+                        ? `Deep reasoning (${usage?.actionCosts.deepReasoning ?? 3} credits) — click for Quick`
+                        : `Quick response (${usage?.actionCosts.chat ?? 1} credit) — click for Deep`
+                    }
+                    className={`h-6 px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      reasoning === 'deep'
+                        ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)]'
+                        : 'bg-black/[0.045] sepia:bg-[#E7DEC9] dark:bg-white/[0.06] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white'
+                    }`}
+                  >
+                    {reasoning === 'deep' ? 'Deep' : 'Quick'}
+                  </button>
+
+                  {/* Image Attachment for Vision Tier */}
+                  <button
+                    type="button"
+                    disabled={isStreaming}
+                    onClick={() => imageInputRef.current?.click()}
+                    aria-label="Attach image for vision analysis"
+                    title={`Attach image (${usage?.actionCosts.vision ?? 5} credits)`}
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                      attachedImage
+                        ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)]'
+                        : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {!isStreaming && (
+                    <span
+                      className="text-[10.5px] font-mono text-[#8A8A85] sepia:text-[#8A7763] dark:text-[#71717A] tabular-nums"
+                      title="Estimated credit cost for this message"
+                    >
+                      {currentEstimatedCost}cr
+                    </span>
+                  )}
+
+                  {isStreaming ? (
+                    <button
+                      type="button"
+                      onClick={stopGeneration}
+                      aria-label="Stop generating"
+                      title="Stop generating"
+                      className="relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 active:scale-95 transition-transform cursor-pointer group"
+                    >
+                      {/* Smooth rotating orbital ring around Stop button */}
+                      <svg
+                        viewBox="0 0 36 36"
+                        aria-hidden="true"
+                        className="absolute inset-0 w-full h-full animate-nabla-stop-orbit pointer-events-none"
+                      >
+                        <circle
+                          cx="18"
+                          cy="18"
+                          r="16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          className="text-[var(--folio-accent)] opacity-20"
+                        />
+                        <circle
+                          cx="18"
+                          cy="18"
+                          r="16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeDasharray="34 68"
+                          className="text-[var(--folio-accent)]"
+                        />
+                      </svg>
+                      <span className="w-7 h-7 rounded-full bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#EDEDEC] text-white dark:text-[#0E0F12] flex items-center justify-center shadow-2xs group-hover:scale-95 transition-transform">
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={!promptInput.trim() || rateLimitRemainingSec > 0}
+                      aria-label="Send prompt"
+                      title="Send (Enter)"
+                      className="w-9 h-9 rounded-full bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] disabled:opacity-35 disabled:pointer-events-none text-white flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer"
+                    >
+                      <ArrowUp className="w-4 h-4 stroke-[2.5]" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </form>
+        </>
+      )}
     </div>
   );
 
@@ -1535,7 +2263,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           onMouseDown={(e) => e.preventDefault()}
           onClick={onOpen}
           aria-label="Open right assistant pane"
-          title="Open Assistant"
+          title="Open Nabla Assistant"
           className="fixed right-0 top-[44%] sm:top-1/2 -translate-y-1/2 z-30 min-w-[44px] min-h-[56px] flex items-center justify-end group cursor-pointer focus:outline-none"
         >
           <span className="w-7 h-14 group-hover:w-8 rounded-l-xl border border-r-0 border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-white/95 sepia:bg-[#FAF5EB]/95 dark:bg-[#1E2129]/95 backdrop-blur-md shadow-sm flex items-center justify-center text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] group-hover:text-[var(--folio-accent-fg)] group-hover:border-[var(--folio-accent)]/40 group-active:scale-95 transition-all">
@@ -1550,7 +2278,6 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           style={{ width: `${paneWidth}px` }}
           className="relative shrink-0 h-full overflow-visible"
         >
-          {/* Tuck-in Edge Arrow Handle on Left Border */}
           <button
             type="button"
             onClick={onClose}
@@ -1561,7 +2288,6 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             <ChevronRight className="w-4 h-4 stroke-[2.3]" />
           </button>
 
-          {/* Left-Edge Drag Resize Handle */}
           <div
             role="separator"
             tabIndex={0}
@@ -1635,6 +2361,15 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           </aside>
         </div>
       )}
+
+      <ContextMenu
+        isOpen={Boolean(chatMenuState)}
+        anchorEl={chatMenuState?.anchorEl}
+        placement="bottom-end"
+        items={chatMenuItems}
+        onClose={() => setChatMenuState(null)}
+        ariaLabel="Conversation actions"
+      />
     </>
   );
 };

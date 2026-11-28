@@ -234,6 +234,154 @@
         }
       },
       "required": ["ownerId", "theme", "proseFont", "updatedAt"]
+    },
+    "AiChat": {
+      "title": "AiChat",
+      "description": "A persistent AI assistant conversation thread owned by a verified user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "docId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "docTitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "messageCount": {
+          "type": "integer"
+        },
+        "lastPreview": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "docId",
+        "docTitle",
+        "messageCount",
+        "lastPreview",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AiChatMessage": {
+      "title": "AiChatMessage",
+      "description": "A single message turn and optional per-response rollback snapshot within a user's AI chat thread.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "chatId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 40000
+        },
+        "actionLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "preferredApply": {
+          "type": "string",
+          "enum": ["", "insert", "replace-selection", "replace-note", "prepend-properties"]
+        },
+        "appliedNotice": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "hasImage": {
+          "type": "boolean"
+        },
+        "rollbackDocId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "rollbackBefore": {
+          "type": "string",
+          "maxLength": 250000
+        },
+        "rollbackLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "rolledBack": {
+          "type": "boolean"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "chatId",
+        "role",
+        "text",
+        "actionLabel",
+        "preferredApply",
+        "appliedNotice",
+        "hasImage",
+        "rollbackDocId",
+        "rollbackBefore",
+        "rollbackLabel",
+        "rolledBack",
+        "seq",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -256,6 +404,14 @@
     "/users/{userId}/preferences/{prefId}": {
       "schema": { "$ref": "#/entities/UserPreferences" },
       "description": "User-synced editor appearance and font preferences."
+    },
+    "/users/{userId}/aiChats/{chatId}": {
+      "schema": { "$ref": "#/entities/AiChat" },
+      "description": "Per-user persisted AI assistant chat sessions."
+    },
+    "/users/{userId}/aiChats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AiChatMessage" },
+      "description": "Individual messages and per-response rollback snapshots for an AI chat session."
     }
   }
 }

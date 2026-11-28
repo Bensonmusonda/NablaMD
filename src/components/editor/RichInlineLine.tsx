@@ -28,6 +28,7 @@ export const RichInlineLine: React.FC<RichInlineLineProps> = ({
   onCaretOffsetChange,
   onCommitInlineText,
   onConvertToMathBlock,
+  onOpenInlineMath,
   onKeyDownBlock,
   onWikiLinkClick,
   registerElement,
@@ -449,6 +450,23 @@ export const RichInlineLine: React.FC<RichInlineLineProps> = ({
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().length > 0) {
       return;
+    }
+
+    // Tapping a rendered inline math chip opens the interactive visual math editor directly
+    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && onOpenInlineMath) {
+      const mathChip = target?.closest<HTMLElement>(
+        '[data-md="plugin"][data-template="math"][data-token-idx]'
+      );
+      if (mathChip) {
+        const idxAttr = mathChip.getAttribute('data-token-idx');
+        const tokenIdx = idxAttr !== null ? Number(idxAttr) : NaN;
+        if (!Number.isNaN(tokenIdx)) {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenInlineMath(block.startLine, tokenIdx);
+          return;
+        }
+      }
     }
 
     if (!isBlockFocused) {

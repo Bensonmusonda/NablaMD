@@ -1,15 +1,47 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import { Readable } from 'stream';
+import { AI_LIMITS_CONFIG } from './aiLimits.ts';
 
+export const SAFE_UID_RE = /^[A-Za-z0-9_-]{4,128}$/;
 export const SAFE_ASSET_ID_RE = /^[a-zA-Z0-9_-]{6,80}\.(webp|png|jpg|jpeg|gif)$/;
-export const MAX_IMAGE_UPLOAD_BYTES = 6 * 1024 * 1024; // 6 MiB
+export const MAX_IMAGE_UPLOAD_BYTES = AI_LIMITS_CONFIG.media.maxImageUploadBytes;
 
 export type AllowedImageMime = 'image/webp' | 'image/png' | 'image/jpeg' | 'image/gif';
+
+export class MediaQuotaExceededError extends Error {
+  status = 413;
+  reason: 'file_count' | 'total_bytes';
+  currentFiles: number;
+  maxFiles: number;
+  currentBytes: number;
+  maxBytes: number;
+
+  constructor(params: {
+    reason: 'file_count' | 'total_bytes';
+    currentFiles: number;
+    maxFiles: number;
+    currentBytes: number;
+    maxBytes: number;
+  }) {
+    super(
+      params.reason === 'file_count'
+        ? `Storage limit reached (${params.maxFiles} files maximum). Delete unused images to upload more.`
+        : `Storage limit reached (${Math.round(params.maxBytes / (1024 * 1024))} MB maximum). Delete unused images to upload more.`
+    );
+    this.name = 'MediaQuotaExceededError';
+    this.reason = params.reason;
+    this.currentFiles = params.currentFiles;
+    this.maxFiles = params.maxFiles;
+    this.currentBytes = params.currentBytes;
+    this.maxBytes = params.maxBytes;
+  }
+}
 
 interface S3StorageConfig {
   endpoint: string;
@@ -150,11 +182,88 @@ export function detectImageMimeFromMagicBytes(buf: Buffer): AllowedImageMime | n
   return null;
 }
 
+export function buildUserAssetsPrefix(uid: string): string {
+  if (!SAFE_UID_RE.test(uid)) {
+    throw new Error('Invalid user identifier.');
+  }
+  return `users/${uid}/assets/`;
+}
+
 export function buildUserAssetObjectKey(uid: string, assetId: string): string {
+  if (!SAFE_UID_RE.test(uid)) {
+    throw new Error('Invalid user identifier.');
+  }
   if (!SAFE_ASSET_ID_RE.test(assetId)) {
     throw new Error('Invalid asset identifier.');
   }
   return `users/${uid}/assets/${assetId}`;
+}
+
+/**
+ * Computes current per-user storage totals directly from the S3/B2 prefix
+ * `users/${uid}/assets/` and checks both file count and byte quotas before upload.
+ */
+async function enforceUserStorageQuota(
+  s3: { client: S3Client; bucket: string },
+  uid: string,
+  targetKey: string,
+  incomingBytes: number
+): Promise<void> {
+  const prefix = buildUserAssetsPrefix(uid);
+  const { maxFilesPerUser, maxTotalBytesPerUser } = AI_LIMITS_CONFIG.media;
+
+  let fileCount = 0;
+  let totalBytes = 0;
+  let existingTargetSize: number | null = null;
+  let continuationToken: string | undefined;
+
+  do {
+    const page = await s3.client.send(
+      new ListObjectsV2Command({
+        Bucket: s3.bucket,
+        Prefix: prefix,
+        ContinuationToken: continuationToken,
+      })
+    );
+
+    for (const item of page.Contents ?? []) {
+      if (!item.Key) continue;
+      const size = typeof item.Size === 'number' && item.Size > 0 ? item.Size : 0;
+      fileCount += 1;
+      totalBytes += size;
+      if (item.Key === targetKey) {
+        existingTargetSize = size;
+      }
+    }
+
+    continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  const projectedFiles = existingTargetSize === null ? fileCount + 1 : fileCount;
+  const projectedBytes =
+    existingTargetSize === null
+      ? totalBytes + incomingBytes
+      : totalBytes - existingTargetSize + incomingBytes;
+
+  if (projectedFiles > maxFilesPerUser) {
+    throw new MediaQuotaExceededError({
+      reason: 'file_count',
+      currentFiles: fileCount,
+      maxFiles: maxFilesPerUser,
+      currentBytes: totalBytes,
+      maxBytes: maxTotalBytesPerUser,
+    });
+  }
+
+  if (projectedBytes > maxTotalBytesPerUser) {
+    throw new MediaQuotaExceededError({
+      reason: 'total_bytes',
+      currentFiles: fileCount,
+      maxFiles: maxFilesPerUser,
+      currentBytes: totalBytes,
+      maxBytes: maxTotalBytesPerUser,
+    });
+  }
 }
 
 export async function uploadUserAsset(
@@ -173,6 +282,8 @@ export async function uploadUserAsset(
   }
 
   const key = buildUserAssetObjectKey(uid, assetId);
+  await enforceUserStorageQuota(s3, uid, key, body.length);
+
   await s3.client.send(
     new PutObjectCommand({
       Bucket: s3.bucket,
@@ -209,18 +320,39 @@ export async function getUserAsset(
     );
 
     if (!res.Body) return null;
+    if (
+      typeof res.ContentLength === 'number' &&
+      res.ContentLength > AI_LIMITS_CONFIG.media.maxImageUploadBytes
+    ) {
+      return null;
+    }
 
     let body: Buffer;
-    if (typeof (res.Body as { transformToByteArray?: () => Promise<Uint8Array> }).transformToByteArray === 'function') {
-      const bytes = await (res.Body as { transformToByteArray: () => Promise<Uint8Array> }).transformToByteArray();
+    if (
+      typeof (res.Body as { transformToByteArray?: () => Promise<Uint8Array> })
+        .transformToByteArray === 'function'
+    ) {
+      const bytes = await (
+        res.Body as { transformToByteArray: () => Promise<Uint8Array> }
+      ).transformToByteArray();
       body = Buffer.from(bytes);
     } else if (res.Body instanceof Readable) {
       const chunks: Buffer[] = [];
+      let total = 0;
       for await (const chunk of res.Body) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += bufChunk.length;
+        if (total > AI_LIMITS_CONFIG.media.maxImageUploadBytes) {
+          return null;
+        }
+        chunks.push(bufChunk);
       }
       body = Buffer.concat(chunks);
     } else {
+      return null;
+    }
+
+    if (body.length > AI_LIMITS_CONFIG.media.maxImageUploadBytes) {
       return null;
     }
 
@@ -242,7 +374,13 @@ export async function getUserAsset(
 
 export async function deleteUserAsset(uid: string, assetId: string): Promise<void> {
   const s3 = getS3Client();
-  if (!s3) return;
+  if (!s3) {
+    const err = new Error('Cloud media storage is not configured on the server.') as Error & {
+      status?: number;
+    };
+    err.status = 503;
+    throw err;
+  }
   const key = buildUserAssetObjectKey(uid, assetId);
   await s3.client.send(
     new DeleteObjectCommand({

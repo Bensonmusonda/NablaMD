@@ -8,6 +8,7 @@ const __dirname = path.dirname(__filename);
 
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const CERTS_FETCH_TIMEOUT_MS = 10_000;
 
 const SAFE_UID_RE = /^[A-Za-z0-9_-]{4,128}$/;
 
@@ -50,6 +51,7 @@ async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string
 
   const res = await fetch(FIREBASE_CERTS_URL, {
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(CERTS_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch Firebase public keys (${res.status})`);
@@ -84,11 +86,13 @@ function decodeBase64UrlBuffer(segment: string): Buffer {
 export interface VerifiedFirebaseUser {
   uid: string;
   email?: string;
+  emailVerified: boolean;
 }
 
 /**
  * Cryptographically verifies a Firebase Auth ID token (RS256) against Google's
  * public X.509 signing certificates and checks issuer, audience, expiry, and UID.
+ * `emailVerified` is true ONLY when `payload.email_verified` is strictly boolean `true`.
  */
 export async function verifyFirebaseIdToken(
   authorizationHeader: string | undefined
@@ -111,7 +115,8 @@ export async function verifyFirebaseIdToken(
     exp?: number;
     iat?: number;
     auth_time?: number;
-    email?: string;
+    email?: unknown;
+    email_verified?: unknown;
   };
 
   try {
@@ -140,22 +145,31 @@ export async function verifyFirebaseIdToken(
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
   if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + 300) return null;
 
-  let certs = await getGooglePublicCerts(false);
-  let cert = certs[header.kid];
-  if (!cert && (!certCache || Date.now() - certCache.fetchedAt > 60_000)) {
-    certs = await getGooglePublicCerts(true);
-    cert = certs[header.kid];
+  let certs: Record<string, string>;
+  try {
+    certs = await getGooglePublicCerts(false);
+    let cert = certs[header.kid];
+    if (!cert && (!certCache || Date.now() - certCache.fetchedAt > 60_000)) {
+      certs = await getGooglePublicCerts(true);
+      cert = certs[header.kid];
+    }
+    if (!cert) return null;
+
+    const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+    const signature = decodeBase64UrlBuffer(sigB64);
+
+    const isValid = crypto.verify('RSA-SHA256', signingInput, cert, signature);
+    if (!isValid) return null;
+  } catch {
+    return null;
   }
-  if (!cert) return null;
 
-  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
-  const signature = decodeBase64UrlBuffer(sigB64);
-
-  const isValid = crypto.verify('RSA-SHA256', signingInput, cert, signature);
-  if (!isValid) return null;
+  const emailVerified =
+    typeof payload.email_verified === 'boolean' && payload.email_verified === true;
 
   return {
     uid: payload.sub,
     email: typeof payload.email === 'string' ? payload.email : undefined,
+    emailVerified,
   };
 }
