@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bold,
+  Bookmark,
   BookOpen,
   Check,
   Code,
@@ -13,6 +14,7 @@ import {
   FilePlus,
   Heading,
   Highlighter,
+  History,
   ImagePlus,
   Italic,
   Maximize2,
@@ -44,12 +46,15 @@ import {
 import { NablaBrandLockup } from './components/NablaBrand';
 import { ProFeaturePrompt } from './components/ProFeaturePrompt';
 import { SettingsModal } from './components/SettingsModal';
+import { VersionHistoryModal } from './components/VersionHistoryModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 import { FolioProvider, useFolio } from './context/FolioContext';
+import { useAutoVersionSnapshot } from './hooks/useAutoVersionSnapshot';
 import { usePlan } from './hooks/usePlan';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { downloadLatexFile } from './lib/latexExport';
 import { downloadMarkdownFile } from './lib/localDirectory';
+import { createNoteVersionSnapshot, VersionApiError } from './lib/noteVersions';
 import { EditorMode } from './types/folio';
 
 const QUICK_SNIPPETS: Array<{
@@ -169,6 +174,8 @@ function FolioWorkspaceShell() {
     setShowNoteMeta,
     selectDocument,
     updateDocumentContent,
+    flushDocumentNow,
+    applyRestoredDocumentContent,
     canUndo,
     canRedo,
     undo,
@@ -192,6 +199,7 @@ function FolioWorkspaceShell() {
     'appearance'
   );
   const [settingsDirectDetail, setSettingsDirectDetail] = useState(false);
+  const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [aiPaneOpen, setAiPaneOpen] = useState(false);
   const [pinnedAiSelection, setPinnedAiSelection] = useState<EditorSelectionSnapshot | null>(null);
@@ -202,6 +210,41 @@ function FolioWorkspaceShell() {
   const { canUse } = usePlan();
 
   const editorRef = useRef<LiveMarkdownEditorHandle | null>(null);
+
+  useAutoVersionSnapshot({
+    enabled: Boolean(user?.emailVerified && isOnline),
+    docId: activeDocument?.id,
+    content: activeDocument?.content,
+    flushDocumentNow,
+  });
+
+  const handleQuickSaveVersion = React.useCallback(async () => {
+    if (!activeDocument) return;
+    if (!user?.emailVerified) {
+      setVersionHistoryOpen(true);
+      return;
+    }
+    if (!isOnline) {
+      showToast('Go online to save a version');
+      return;
+    }
+    try {
+      await flushDocumentNow(activeDocument.id);
+      const res = await createNoteVersionSnapshot(activeDocument.id, 'manual');
+      if (res.skipped) {
+        showToast('No changes since the latest version');
+      } else {
+        showToast('Version saved');
+      }
+    } catch (err) {
+      if (err instanceof VersionApiError && err.isCapReached) {
+        setVersionHistoryOpen(true);
+        showToast(err.message);
+      } else {
+        showToast(err instanceof Error ? err.message : 'Unable to save version');
+      }
+    }
+  }, [activeDocument, flushDocumentNow, isOnline, showToast, user]);
 
   const handleExportLatex = React.useCallback(() => {
     if (!activeDocument) return;
@@ -264,7 +307,7 @@ function FolioWorkspaceShell() {
         return;
       }
 
-      if (settingsOpen || !activeDocument) return;
+      if (settingsOpen || versionHistoryOpen || !activeDocument) return;
       const target = e.target as HTMLElement | null;
       const tagName = target?.tagName?.toLowerCase();
       if (tagName === 'input' || tagName === 'textarea' || tagName === 'math-field' || target?.closest('math-field')) {
@@ -290,7 +333,7 @@ function FolioWorkspaceShell() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDocument, editorMode, focusMode, redo, settingsOpen, undo]);
+  }, [activeDocument, editorMode, focusMode, redo, settingsOpen, undo, versionHistoryOpen]);
 
   const openSettings = (
     section: 'appearance' | 'plugins' | 'sync' = 'appearance',
@@ -369,6 +412,23 @@ function FolioWorkspaceShell() {
           label: 'Export PDF',
           icon: <Printer className="w-3.5 h-3.5" />,
           onSelect: handleExportPdf,
+        },
+        {
+          id: 'save-version',
+          label: 'Save Version',
+          icon: <Bookmark className="w-3.5 h-3.5" />,
+          separatorBefore: true,
+          onSelect: () => {
+            void handleQuickSaveVersion();
+          },
+        },
+        {
+          id: 'version-history',
+          label: 'Version History',
+          icon: <History className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            setVersionHistoryOpen(true);
+          },
         }
       );
       if (editorMode !== 'read') {
@@ -443,6 +503,7 @@ function FolioWorkspaceShell() {
     editorMode,
     handleExportLatex,
     handleExportPdf,
+    handleQuickSaveVersion,
     showToast,
   ]);
 
@@ -740,14 +801,30 @@ function FolioWorkspaceShell() {
           editorRef.current?.insertMarkdown(md);
           showToast('Inserted into note');
         }}
-        onReplaceSelectionInNote={(md, snap) => {
+        onReplaceSelectionInNote={async (md, snap) => {
           if (!activeDocument) return false;
+          if (user?.emailVerified && isOnline) {
+            try {
+              await flushDocumentNow(activeDocument.id);
+              await createNoteVersionSnapshot(activeDocument.id, 'ai-replace-selection');
+            } catch {
+              // Best-effort pre-AI snapshot; never block applying the edit
+            }
+          }
           const ok = editorRef.current?.replaceSelection(md, snap) ?? false;
           if (ok) showToast('Selection replaced');
           return ok;
         }}
-        onReplaceEntireNote={(md) => {
+        onReplaceEntireNote={async (md) => {
           if (!activeDocument) return;
+          if (user?.emailVerified && isOnline) {
+            try {
+              await flushDocumentNow(activeDocument.id);
+              await createNoteVersionSnapshot(activeDocument.id, 'ai-replace-note');
+            } catch {
+              // Best-effort pre-AI snapshot; never block applying the edit
+            }
+          }
           updateDocumentContent(activeDocument.id, md);
           showToast('Applied to note');
         }}
@@ -797,6 +874,18 @@ function FolioWorkspaceShell() {
             handleExportPdf();
           });
         }}
+      />
+
+      {/* Version History Modal */}
+      <VersionHistoryModal
+        isOpen={versionHistoryOpen}
+        onClose={() => setVersionHistoryOpen(false)}
+        docId={activeDocument?.id ?? null}
+        docTitle={activeDocument?.title ?? 'Untitled Note'}
+        isSignedInVerified={Boolean(user?.emailVerified)}
+        onFlushBeforeSnapshot={flushDocumentNow}
+        onRestoredContent={applyRestoredDocumentContent}
+        onShowToast={showToast}
       />
 
       {/* Pro Feature Prompt (shown only when a gated action is attempted) */}

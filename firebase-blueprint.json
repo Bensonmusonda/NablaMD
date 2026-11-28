@@ -124,6 +124,75 @@
       },
       "required": ["id", "ownerId", "workspaceId", "folderId", "title", "content", "createdAt", "updatedAt"]
     },
+    "DocumentVersion": {
+      "title": "DocumentVersion",
+      "description": "An immutable server-created version snapshot of a markdown note.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "docId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 250000
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["manual", "auto", "ai-replace-note", "ai-replace-selection", "pre-restore"]
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "createdAtMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "docId",
+        "title",
+        "content",
+        "contentHash",
+        "reason",
+        "label",
+        "pinned",
+        "createdAtMs",
+        "createdAt"
+      ]
+    },
     "Plugin": {
       "title": "Plugin",
       "description": "An extensible markdown syntax plugin definition synced across devices.",
@@ -396,6 +465,10 @@
     "/users/{userId}/documents/{docId}": {
       "schema": { "$ref": "#/entities/Document" },
       "description": "Markdown documents stored inside user workspaces and folders."
+    },
+    "/users/{userId}/documents/{docId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/DocumentVersion" },
+      "description": "Immutable server-managed note version snapshots (owner read-only from client)."
     },
     "/users/{userId}/plugins/{pluginId}": {
       "schema": { "$ref": "#/entities/Plugin" },

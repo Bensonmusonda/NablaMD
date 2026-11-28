@@ -9,6 +9,7 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -552,6 +553,104 @@ describe('Firestore Security Rules — Server-Only Collections (Entitlements)', 
         plan: 'pro',
         updatedAt: serverTimestamp(),
       })
+    );
+  });
+});
+
+describe('Firestore Security Rules — Document Versions (Server-Only Writes)', () => {
+  async function seedVersion(ownerId = 'userA', docId = 'doc1', versionId = 'ver1') {
+    await seedWorkspaceAndDocument(ownerId, 'ws1', docId);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      await setDoc(doc(adminDb, `users/${ownerId}/documents/${docId}/versions/${versionId}`), {
+        id: versionId,
+        ownerId,
+        docId,
+        title: 'Seed Document',
+        content: 'Snapshot body',
+        contentHash: 'a'.repeat(64),
+        reason: 'manual',
+        label: 'Checkpoint 1',
+        pinned: true,
+        createdAtMs: Date.now(),
+        createdAt: now,
+      });
+    });
+  }
+
+  it('1. Verified owner can get and list their own note versions', async () => {
+    await seedVersion('userA', 'doc1', 'ver1');
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertSucceeds(getDoc(doc(userADb, 'users/userA/documents/doc1/versions/ver1')));
+    await assertSucceeds(
+      getDocs(
+        query(
+          collection(userADb, 'users/userA/documents/doc1/versions'),
+          where('ownerId', '==', 'userA')
+        )
+      )
+    );
+  });
+
+  it('2. Client cannot create, update, or delete a version snapshot (server-only via Admin SDK)', async () => {
+    await seedVersion('userA', 'doc1', 'ver1');
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertFails(
+      setDoc(doc(userADb, 'users/userA/documents/doc1/versions/verClient'), {
+        id: 'verClient',
+        ownerId: 'userA',
+        docId: 'doc1',
+        title: 'Spoofed',
+        content: 'Client-written snapshot',
+        contentHash: 'b'.repeat(64),
+        reason: 'manual',
+        label: 'Client write',
+        pinned: true,
+        createdAtMs: Date.now(),
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/documents/doc1/versions/ver1'), {
+        label: 'Tampered label',
+        pinned: false,
+      })
+    );
+
+    await assertFails(deleteDoc(doc(userADb, 'users/userA/documents/doc1/versions/ver1')));
+  });
+
+  it('3. Cross-user read/list on another user note versions is denied', async () => {
+    await seedVersion('userA', 'doc1', 'ver1');
+    const userBDb = verifiedContext('userB').firestore();
+
+    await assertFails(getDoc(doc(userBDb, 'users/userA/documents/doc1/versions/ver1')));
+    await assertFails(
+      getDocs(
+        query(
+          collection(userBDb, 'users/userA/documents/doc1/versions'),
+          where('ownerId', '==', 'userA')
+        )
+      )
+    );
+  });
+
+  it('4. Unverified email owner cannot read or list note versions', async () => {
+    await seedVersion('userA', 'doc1', 'ver1');
+    const unverifiedDb = unverifiedContext('userA').firestore();
+
+    await assertFails(getDoc(doc(unverifiedDb, 'users/userA/documents/doc1/versions/ver1')));
+    await assertFails(
+      getDocs(
+        query(
+          collection(unverifiedDb, 'users/userA/documents/doc1/versions'),
+          where('ownerId', '==', 'userA')
+        )
+      )
     );
   });
 });

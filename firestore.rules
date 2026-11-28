@@ -238,6 +238,13 @@ service cloud.firestore {
           || incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'updatedAt'])
         );
       allow delete: if isVerifiedOwner(userId) && isValidId(docId);
+
+      // Server-only immutable version snapshots: verified owner can read, never write/edit/delete from client.
+      match /versions/{versionId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(docId) && isValidId(versionId);
+        allow list: if isVerifiedOwner(userId) && isValidId(docId) && resource.data.ownerId == request.auth.uid;
+        allow create, update, delete: if false;
+      }
     }
 
     match /users/{userId}/plugins/{pluginId} {

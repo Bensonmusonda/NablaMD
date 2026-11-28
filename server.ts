@@ -29,6 +29,21 @@ import {
   SAFE_ASSET_ID_RE,
   uploadUserAsset,
 } from './server/mediaStorage.ts';
+import {
+  consumeVersionRateToken,
+  createFirestoreVersionStore,
+  createNoteVersion,
+  deleteNoteCascade,
+  listNoteVersions,
+  NoteNotFoundError,
+  parseCreateVersionBody,
+  restoreNoteVersion,
+  SAFE_DOC_ID_RE,
+  SAFE_VERSION_ID_RE,
+  VersionCapReachedError,
+  VersionNotFoundError,
+  VersionValidationError,
+} from './server/noteVersions.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -588,6 +603,14 @@ async function startServer() {
     message: { error: 'Too many delete requests. Please wait a minute and try again.' },
   });
 
+  const versionsWriteLimiter = rateLimit({
+    windowMs: AI_LIMITS_CONFIG.ipRateLimits.windowMs,
+    limit: AI_LIMITS_CONFIG.ipRateLimits.versionsWriteMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many version history requests. Please wait a minute and try again.' },
+  });
+
   app.use('/api', enforceAllowedOriginApi, apiDefaultLimiter);
 
   // Separate, tight JSON parsers: 16kb default for standard API routes, 8mb only for /api/ai/chat.
@@ -815,6 +838,207 @@ async function startServer() {
     } catch (err) {
       console.error('Media delete failed:', err);
       res.status(500).json({ error: 'Failed to delete media asset.' });
+    }
+  });
+
+  // --- Authenticated, Server-Enforced Note Version History Endpoints ---
+  app.get('/api/notes/:docId/versions', async (req, res) => {
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to view version history.' });
+        return;
+      }
+
+      const docId = (req.params.docId || '').trim();
+      if (!SAFE_DOC_ID_RE.test(docId)) {
+        res.status(400).json({ error: 'Invalid note identifier.' });
+        return;
+      }
+
+      const store = createFirestoreVersionStore();
+      const result = await listNoteVersions(store, { uid: user.uid, docId });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof VersionValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof NoteNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Version list Firestore permission error:', err);
+        res.status(503).json({ error: 'Version history is temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to list note versions:', err);
+      res.status(500).json({ error: 'Unable to load version history right now.' });
+    }
+  });
+
+  app.post('/api/notes/:docId/versions', versionsWriteLimiter, async (req, res) => {
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to save versions.' });
+        return;
+      }
+
+      const docId = (req.params.docId || '').trim();
+      if (!SAFE_DOC_ID_RE.test(docId)) {
+        res.status(400).json({ error: 'Invalid note identifier.' });
+        return;
+      }
+
+      const parsed = parseCreateVersionBody(req.body);
+
+      const rateCheck = consumeVersionRateToken(user.uid);
+      if (!rateCheck.allowed) {
+        res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many version saves. Please wait ${rateCheck.retryAfterSeconds}s before trying again.`,
+          retryAfterSeconds: rateCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const store = createFirestoreVersionStore();
+      const result = await createNoteVersion(store, {
+        uid: user.uid,
+        docId,
+        reason: parsed.reason,
+        label: parsed.label,
+      });
+
+      res.status(result.skipped ? 200 : 201).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof VersionValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof NoteNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (err instanceof VersionCapReachedError) {
+        res.status(409).json({
+          error: err.message,
+          code: err.code,
+          plan: err.plan,
+          limit: err.limit,
+          pinnedCount: err.pinnedCount,
+          upgradeHint: err.upgradeHint,
+        });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Version create Firestore permission error:', err);
+        res.status(503).json({ error: 'Version history is temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to create note version:', err);
+      res.status(500).json({ error: 'Unable to save version snapshot right now.' });
+    }
+  });
+
+  app.post('/api/notes/:docId/versions/:versionId/restore', versionsWriteLimiter, async (req, res) => {
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to restore versions.' });
+        return;
+      }
+
+      const docId = (req.params.docId || '').trim();
+      const versionId = (req.params.versionId || '').trim();
+      if (!SAFE_DOC_ID_RE.test(docId) || !SAFE_VERSION_ID_RE.test(versionId)) {
+        res.status(400).json({ error: 'Invalid note or version identifier.' });
+        return;
+      }
+
+      const rateCheck = consumeVersionRateToken(user.uid);
+      if (!rateCheck.allowed) {
+        res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many version requests. Please wait ${rateCheck.retryAfterSeconds}s before trying again.`,
+          retryAfterSeconds: rateCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const store = createFirestoreVersionStore();
+      const result = await restoreNoteVersion(store, {
+        uid: user.uid,
+        docId,
+        versionId,
+      });
+
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof VersionValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof NoteNotFoundError || err instanceof VersionNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (err instanceof VersionCapReachedError) {
+        res.status(409).json({
+          error: err.message,
+          code: err.code,
+          plan: err.plan,
+          limit: err.limit,
+          pinnedCount: err.pinnedCount,
+          upgradeHint: err.upgradeHint,
+        });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Version restore Firestore permission error:', err);
+        res.status(503).json({ error: 'Version history is temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to restore note version:', err);
+      res.status(500).json({ error: 'Unable to restore version right now.' });
+    }
+  });
+
+  app.delete('/api/notes/:docId', mediaDeleteLimiter, async (req, res) => {
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to delete notes.' });
+        return;
+      }
+
+      const docId = (req.params.docId || '').trim();
+      if (!SAFE_DOC_ID_RE.test(docId)) {
+        res.status(400).json({ error: 'Invalid note identifier.' });
+        return;
+      }
+
+      const store = createFirestoreVersionStore();
+      const result = await deleteNoteCascade(store, { uid: user.uid, docId });
+      res.json({ ok: true, deletedDocId: docId, ...result });
+    } catch (err) {
+      if (err instanceof VersionValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof NoteNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Cascade delete Firestore permission error:', err);
+        res.status(503).json({ error: 'Unable to delete note right now.' });
+        return;
+      }
+      console.error('Failed to cascade-delete note:', err);
+      res.status(500).json({ error: 'Unable to delete note right now.' });
     }
   });
 

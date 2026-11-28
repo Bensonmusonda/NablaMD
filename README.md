@@ -13,7 +13,16 @@ Copy `.env.example` and configure secrets in your runtime environment:
 
 Per-plan quotas and feature flags live in `shared/plans.ts` (shared between client and server). Server-wide operational limits (per-minute rate limits, action credit costs, payload sizes, timeouts, context caps, and IP rate limits) live in `server/aiLimits.ts`.
 
-## Running Firestore Rules Tests
+## Running Tests
+
+### Unit Tests (No Emulator Required)
+
+```bash
+npm run test:latex     # Markdown-to-LaTeX security & formatting tests
+npm run test:versions  # Server-side version cap, pinning, dedupe, concurrency & cascade delete tests
+```
+
+### Firestore Rules Tests (Requires Firestore Emulator)
 
 Requires Java (JRE 11+) and the Firebase CLI (`firebase`) to launch the local Firestore emulator:
 
@@ -21,7 +30,7 @@ Requires Java (JRE 11+) and the Firebase CLI (`firebase`) to launch the local Fi
 npm run test:rules
 ```
 
-This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md`, the `aiChats` / `messages` rules suite, and server-only collection default-deny checks in `firestore.rules.test.ts` against `firestore.rules`.
+This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md`, the `aiChats` / `messages` rules suite, server-only `entitlements` / `usage` / `usageGlobal` default-deny checks, and `users/{uid}/documents/{docId}/versions/{versionId}` read-only owner / server-only write checks in `firestore.rules.test.ts` against `firestore.rules`.
 
 ## Deployment Notes
 
@@ -39,14 +48,14 @@ Configure the Cloud Run service scaling settings in the Google Cloud Console:
 
 ### Firestore IAM Permissions (Least Privilege)
 
-Server-side entitlement lookups read `entitlements/{uid}`, and AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}` in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps all three collections completely denied to client SDKs.
+Server-side entitlement lookups read `entitlements/{uid}`, AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}`, and version history manages `users/{uid}/documents/{docId}/versions/{versionId}` and cascade deletes in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps `entitlements`, `usage`, and `usageGlobal` denied to clients and restricts `versions` to owner reads only.
 
 Grant **only `roles/datastore.user` (Cloud Datastore User)** — no broader role — on Google Cloud project `gen-lang-client-0962604343` to:
 
 1. **AI Studio preview service account:** `ais-sandbox@ais-europe-west2-b7546ad528ad4.iam.gserviceaccount.com`
-   - Required so the AI Studio preview backend can read `entitlements/{uid}` and run server-side Firestore quota transactions (`GET /api/me`, `GET /api/ai/usage`, `POST /api/ai/chat`, and `POST /api/media/upload`).
+   - Required so the AI Studio preview backend can read `entitlements/{uid}` and run server-side Firestore transactions (`GET /api/me`, `GET /api/ai/usage`, `POST /api/ai/chat`, `POST /api/media/upload`, and `/api/notes/:docId/versions`).
 2. **Cloud Run runtime service account** (the service account configured on your deployed Cloud Run revision in `gen-lang-client-0962604343`)
-   - Required so the deployed production service can read `entitlements/{uid}` and update `usage` / `usageGlobal` in Firestore via Application Default Credentials.
+   - Required so the deployed production service can read `entitlements/{uid}` and update `usage` / `usageGlobal` / note `versions` in Firestore via Application Default Credentials.
 
 ## Design Decisions
 
@@ -62,3 +71,9 @@ Grant **only `roles/datastore.user` (Cloud Datastore User)** — no broader role
 - **Soft client-side gating for browser-only exports**: Plain Markdown (`.md`) download is always free on every plan. LaTeX (`.tex`) and PDF exports run entirely in the browser and are soft-gated via `usePlan().canUse('texExport')` / `canUse('pdfExport')`; attempting a gated export on Free opens `ProFeaturePrompt` with `"This is a Pro feature. Billing isn't available yet."` (no passive upgrade banners).
 - **Pure Markdown-to-LaTeX converter (`src/lib/latexExport.ts`)**: `markdownToLatex(markdown, title)` produces a standalone, compilable `.tex` document (`article`, `amsmath`/`amssymb`, `hyperref`, `ulem`) with single-pass escaping in prose only—never inside `$...$`/`$$...$$` math or code (`\verb|...|` in body prose, `\texttt{...}` fallback inside moving arguments like headings, and `verbatim` for fenced blocks). Images are emitted as `% Image omitted` comments + italic placeholders, `[[wiki-links]]` as plain escaped text, and GFM tables as aligned `tabular` environments with math-pipe awareness. Run unit tests via `npm run test:latex`.
 - **Print-stylesheet PDF export (`src/index.css` + `window.print()`)**: PDF export temporarily switches the active note into clean read view and syncs `document.title` (restored on `afterprint`), while `@media print` hides app chrome, forces crisp dark-on-white paper contrast regardless of Dark/Sepia theme, unclips scroll containers for multi-page output, and applies page-break hygiene on headings, equations, code blocks, and tables.
+
+### Stage 2 — Version History
+
+- **Hard server-enforced per-plan cap (`server/noteVersions.ts`)**: Snapshots are stored under `users/{uid}/documents/{docId}/versions/{versionId}` and written exclusively by the server via the Firebase Admin SDK (`firestore.rules` permits verified owner `get`/`list` and hard-denies all client `create`/`update`/`delete`). `POST /api/notes/:docId/versions` accepts only `{ reason, label? }` and reads the note's content directly from Firestore so clients can never inject arbitrary or oversized snapshot payloads.
+- **Single-transaction cap, pinning & deduplication**: Inside one Firestore transaction, the server reads `entitlements/{uid}`, enforces `getLimit(plan, 'versionsPerNote')` (Free: 10, Pro: 100), skips creating a duplicate when the note's SHA-256 content hash matches the latest version, and evicts the oldest non-pinned (`pinned === false`) snapshot when at the cap. User-created (`manual`) snapshots are pinned and never evicted automatically; if every slot is pinned at the cap, the server returns `409 VERSION_CAP_REACHED` (with `PRO_FEATURE_MESSAGE` on Free).
+- **Safe restore & cascade deletion**: `POST /api/notes/:docId/versions/:versionId/restore` saves a `pre-restore` snapshot of the current note state first in the same transaction before restoring the selected version's content. Signed-in note deletion routes through `DELETE /api/notes/:docId`, which batch-deletes the `versions` subcollection and the parent note (and still sweeps orphaned versions if the parent note was already deleted). Because `firestore.rules` still permits direct client `delete` on notes for offline Firestore SDK support, a modified client bypassing the API could leave orphaned version subcollections until cleaned by calling `DELETE /api/notes/:docId` or adding a future Firestore `onDocumentDeleted` Cloud Function.

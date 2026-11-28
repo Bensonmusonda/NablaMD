@@ -53,9 +53,15 @@ export interface AiLimitsConfig {
     apiDefaultMax: number;
     mediaUploadMax: number;
     mediaDeleteMax: number;
+    versionsWriteMax: number;
   };
   media: {
     maxImageUploadBytes: number;
+  };
+  versions: {
+    perMinuteLimit: number;
+    maxLabelChars: number;
+    deleteBatchSize: number;
   };
 }
 
@@ -113,8 +119,14 @@ export const AI_LIMITS_CONFIG: AiLimitsConfig = {
     apiDefaultMax: 120,
     mediaUploadMax: 15,
     mediaDeleteMax: 20,
+    versionsWriteMax: 30,
   },
   media: {
     maxImageUploadBytes: 6 * 1024 * 1024, // 6 MiB per note image upload
+  },
+  versions: {
+    perMinuteLimit: 20,
+    maxLabelChars: 80,
+    deleteBatchSize: 400,
   },
 };

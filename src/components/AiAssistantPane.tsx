@@ -122,8 +122,8 @@ interface AiAssistantPaneProps {
   onReplaceSelectionInNote: (
     markdown: string,
     snapshot?: EditorSelectionSnapshot | null
-  ) => boolean;
-  onReplaceEntireNote: (markdown: string) => void;
+  ) => boolean | Promise<boolean>;
+  onReplaceEntireNote: (markdown: string) => void | Promise<void>;
   onPrependProperties: (frontmatter: string) => void;
   onRollbackDocumentContent: (docId: string, previousContent: string) => void;
 }
@@ -1282,13 +1282,13 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     recordResponseChange(msg.id, 'Inserted snippet', docId, beforeContent);
   };
 
-  const handleReplaceSelection = (msg: AiChatMessage) => {
+  const handleReplaceSelection = async (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
     if (!cleaned || !activeDocument) return;
     const beforeContent = activeDocument.content;
     const docId = activeDocument.id;
     const snap = msg.selectionUsed || pinnedSelection;
-    const ok = onReplaceSelectionInNote(cleaned, snap);
+    const ok = await onReplaceSelectionInNote(cleaned, snap);
     if (ok) {
       recordResponseChange(msg.id, 'Replaced selection', docId, beforeContent);
       onClearPinnedSelection();
@@ -1297,12 +1297,12 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     }
   };
 
-  const handleReplaceNote = (msg: AiChatMessage) => {
+  const handleReplaceNote = async (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
     if (!cleaned || !activeDocument) return;
     const beforeContent = activeDocument.content;
     const docId = activeDocument.id;
-    onReplaceEntireNote(cleaned);
+    await onReplaceEntireNote(cleaned);
     recordResponseChange(msg.id, 'Applied to note', docId, beforeContent);
   };
 

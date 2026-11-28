@@ -35,6 +35,7 @@ import {
 } from '../lib/firebase';
 import { ImportedDirectoryBundle } from '../lib/localDirectory';
 import { syncAllPendingMediaAssets } from '../lib/mediaStorage';
+import { deleteNoteCascadeOnServer } from '../lib/noteVersions';
 import { isAccentPaletteId } from '../lib/themePalettes';
 import {
   AccentPaletteId,
@@ -131,6 +132,8 @@ interface FolioContextValue {
   deleteFolder: (folderId: string) => Promise<void>;
   createDocument: (title: string, folderId?: string, initialContent?: string) => Promise<string>;
   updateDocumentContent: (docId: string, content: string) => void;
+  flushDocumentNow: (docId: string) => Promise<void>;
+  applyRestoredDocumentContent: (docId: string, content: string) => void;
   canUndo: boolean;
   canRedo: boolean;
   undo: () => void;
@@ -1218,6 +1221,34 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [clearDocSyncTimers, user]
   );
 
+  const flushDocumentNow = useCallback(
+    async (docId: string): Promise<void> => {
+      await flushPendingDoc(docId);
+    },
+    [flushPendingDoc]
+  );
+
+  const applyRestoredDocumentContent = useCallback(
+    (docId: string, content: string) => {
+      const bounded = content.slice(0, 250000);
+      clearDocSyncTimers(docId);
+      pendingContents.current.delete(docId);
+      setDirtyDocIds((prev) => {
+        if (!prev[docId]) return prev;
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      });
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === docId ? { ...d, content: bounded, updatedAt: Date.now() } : d))
+      );
+      if (pendingContents.current.size === 0 && user) {
+        setSyncStatus('synced');
+      }
+    },
+    [clearDocSyncTimers, user]
+  );
+
   const flushAllPendingDocs = useCallback(async (): Promise<number> => {
     const ids = Array.from(pendingContents.current.keys());
     if (ids.length === 0) return 0;
@@ -1496,6 +1527,15 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
+      for (const d of wsDocs) {
+        clearDocSyncTimers(d.id);
+        pendingContents.current.delete(d.id);
+      }
+
+      if (user.emailVerified && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        await Promise.allSettled(wsDocs.map((d) => deleteNoteCascadeOnServer(d.id)));
+      }
+
       const batch = writeBatch(db);
       for (const d of wsDocs) {
         batch.delete(doc(db, `users/${user.uid}/documents`, d.id));
@@ -1514,7 +1554,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         handleFirestoreError(err, OperationType.DELETE, `users/${user.uid}/workspaces/${workspaceId}`);
       }
     },
-    [activeWorkspaceId, documents, folders, showToast, user, workspaces]
+    [activeWorkspaceId, clearDocSyncTimers, documents, folders, showToast, user, workspaces]
   );
 
   const createFolder = useCallback(
@@ -1853,13 +1893,41 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const deleteDocument = useCallback(
     async (docId: string) => {
       const wsDocs = documents.filter((d) => d.workspaceId === activeWorkspaceId && d.id !== docId);
+      clearDocSyncTimers(docId);
+      pendingContents.current.delete(docId);
+      setDirtyDocIds((prev) => {
+        if (!prev[docId]) return prev;
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      });
+
       if (!user) {
         setDocuments((prev) => prev.filter((d) => d.id !== docId));
         if (activeDocumentId === docId) setActiveDocumentId(wsDocs[0]?.id || '');
         showToast('Note deleted');
         return;
       }
+
       const path = `users/${user.uid}/documents/${docId}`;
+      const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+
+      if (user.emailVerified && isOnlineNow) {
+        try {
+          await deleteNoteCascadeOnServer(docId);
+          setDocuments((prev) => prev.filter((d) => d.id !== docId));
+          if (activeDocumentId === docId) setActiveDocumentId(wsDocs[0]?.id || '');
+          showToast('Note deleted');
+          return;
+        } catch (err) {
+          // Fall back to direct Firestore delete only on network failure so offline deletes still work.
+          if (!(err instanceof TypeError)) {
+            showToast(err instanceof Error ? err.message : 'Unable to delete note');
+            return;
+          }
+        }
+      }
+
       try {
         await deleteDoc(doc(db, `users/${user.uid}/documents`, docId));
         if (activeDocumentId === docId) setActiveDocumentId(wsDocs[0]?.id || '');
@@ -1868,7 +1936,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         handleFirestoreError(err, OperationType.DELETE, path);
       }
     },
-    [activeDocumentId, activeWorkspaceId, documents, showToast, user]
+    [activeDocumentId, activeWorkspaceId, clearDocSyncTimers, documents, showToast, user]
   );
 
   const openWikiLink = useCallback(
@@ -2302,6 +2370,8 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     deleteFolder,
     createDocument,
     updateDocumentContent,
+    flushDocumentNow,
+    applyRestoredDocumentContent,
     canUndo,
     canRedo,
     undo,
