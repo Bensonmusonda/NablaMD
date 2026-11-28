@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   Eye,
+  FileCode2,
   FilePlus,
   Heading,
   Highlighter,
@@ -19,6 +20,7 @@ import {
   MoreVertical,
   PanelLeft,
   Plus,
+  Printer,
   Quote,
   Redo2,
   RefreshCw,
@@ -40,10 +42,13 @@ import {
   LiveMarkdownEditorHandle,
 } from './components/LiveMarkdownEditor';
 import { NablaBrandLockup } from './components/NablaBrand';
+import { ProFeaturePrompt } from './components/ProFeaturePrompt';
 import { SettingsModal } from './components/SettingsModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 import { FolioProvider, useFolio } from './context/FolioContext';
+import { usePlan } from './hooks/usePlan';
 import { usePWAInstall } from './hooks/usePWAInstall';
+import { downloadLatexFile } from './lib/latexExport';
 import { downloadMarkdownFile } from './lib/localDirectory';
 import { EditorMode } from './types/folio';
 
@@ -192,9 +197,57 @@ function FolioWorkspaceShell() {
   const [pinnedAiSelection, setPinnedAiSelection] = useState<EditorSelectionSnapshot | null>(null);
   const [modeMenuAnchor, setModeMenuAnchor] = useState<HTMLElement | null>(null);
   const [docMenuAnchor, setDocMenuAnchor] = useState<HTMLElement | null>(null);
+  const [proPromptFeature, setProPromptFeature] = useState<string | null>(null);
   const { isOnline } = usePWAInstall();
+  const { canUse } = usePlan();
 
   const editorRef = useRef<LiveMarkdownEditorHandle | null>(null);
+
+  const handleExportLatex = React.useCallback(() => {
+    if (!activeDocument) return;
+    if (!canUse('texExport')) {
+      setProPromptFeature('LaTeX (.tex) Export');
+      return;
+    }
+    downloadLatexFile(activeDocument.title, activeDocument.content);
+    showToast('Exported .tex file');
+  }, [activeDocument, canUse, showToast]);
+
+  const handleExportPdf = React.useCallback(() => {
+    if (!activeDocument) return;
+    if (!canUse('pdfExport')) {
+      setProPromptFeature('PDF Export');
+      return;
+    }
+    const previousTitle = document.title;
+    const previousMode = editorMode;
+    document.title = activeDocument.title.trim() || 'Untitled Note';
+
+    let restored = false;
+    const restoreAfterPrint = () => {
+      if (restored) return;
+      restored = true;
+      document.title = previousTitle;
+      if (previousMode !== 'read') {
+        setEditorMode(previousMode);
+      }
+    };
+
+    window.addEventListener('afterprint', restoreAfterPrint, { once: true });
+
+    if (previousMode !== 'read') {
+      setEditorMode('read');
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.print();
+        });
+      });
+    } else {
+      requestAnimationFrame(() => {
+        window.print();
+      });
+    }
+  }, [activeDocument, canUse, editorMode, setEditorMode]);
 
   const openAiPaneWithCurrentSelection = () => {
     const snap = editorRef.current?.getSelectionSnapshot();
@@ -299,11 +352,23 @@ function FolioWorkspaceShell() {
         },
         {
           id: 'export-markdown',
-          label: 'Export (.md)',
+          label: 'Export Markdown (.md)',
           icon: <Download className="w-3.5 h-3.5" />,
           onSelect: () => {
             downloadMarkdownFile(activeDocument.title, activeDocument.content);
           },
+        },
+        {
+          id: 'export-latex',
+          label: 'Export LaTeX (.tex)',
+          icon: <FileCode2 className="w-3.5 h-3.5" />,
+          onSelect: handleExportLatex,
+        },
+        {
+          id: 'export-pdf',
+          label: 'Export PDF',
+          icon: <Printer className="w-3.5 h-3.5" />,
+          onSelect: handleExportPdf,
         }
       );
       if (editorMode !== 'read') {
@@ -371,10 +436,18 @@ function FolioWorkspaceShell() {
     }
 
     return items;
-  }, [activeDocument, createDocument, deleteDocument, editorMode, showToast]);
+  }, [
+    activeDocument,
+    createDocument,
+    deleteDocument,
+    editorMode,
+    handleExportLatex,
+    handleExportPdf,
+    showToast,
+  ]);
 
   return (
-    <div className="h-full min-h-[100dvh] w-full flex overflow-hidden bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]">
+    <div className="nabla-app-shell h-full min-h-[100dvh] w-full flex overflow-hidden bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]">
       {/* Left Directory Sidebar / Mobile Slide-Over Drawer */}
       <WorkspaceDrawer
         isOpen={drawerOpen}
@@ -384,10 +457,10 @@ function FolioWorkspaceShell() {
       />
 
       {/* Primary Writing Pane */}
-      <div className="flex-1 min-w-0 flex flex-col h-full relative">
+      <div className="nabla-primary-pane flex-1 min-w-0 flex flex-col h-full relative">
         {/* Compact Minimalist Top Bar (48px) */}
         {!focusMode && (
-          <header className="h-12 shrink-0 px-2 sm:px-4 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] flex items-center justify-between gap-2">
+          <header className="print:hidden h-12 shrink-0 px-2 sm:px-4 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] flex items-center justify-between gap-2">
             <div className="flex items-center gap-1 min-w-0">
               <button
                 type="button"
@@ -507,7 +580,7 @@ function FolioWorkspaceShell() {
 
         {/* Focus Mode Floating Exit Trigger */}
         {focusMode && (
-          <div className="absolute top-3 right-3 z-30">
+          <div className="print:hidden absolute top-3 right-3 z-30">
             <button
               type="button"
               onClick={() => setFocusMode(false)}
@@ -524,7 +597,7 @@ function FolioWorkspaceShell() {
           <div
             role="status"
             aria-live="polite"
-            className="shrink-0 px-4 py-2 bg-[#F4F4F1] sepia:bg-[#ECE4D3] dark:bg-[#16181D] text-xs text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] flex items-center justify-center gap-2"
+            className="print:hidden shrink-0 px-4 py-2 bg-[#F4F4F1] sepia:bg-[#ECE4D3] dark:bg-[#16181D] text-xs text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] flex items-center justify-center gap-2"
           >
             <WifiOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>Offline — changes are saved locally and will sync when back online.</span>
@@ -532,7 +605,7 @@ function FolioWorkspaceShell() {
         )}
 
         {/* Scrollable Writing Canvas */}
-        <main className="flex-1 overflow-y-auto relative flex flex-col">
+        <main className="nabla-print-canvas flex-1 overflow-y-auto relative flex flex-col">
           {activeDocument ? (
             <LiveMarkdownEditor
               ref={editorRef}
@@ -573,7 +646,7 @@ function FolioWorkspaceShell() {
         {/* Floating Action Stack: Back Button (when navigated via link) above Editor Mode Picker */}
         {!focusMode && activeDocument && (
           <div
-            className={`absolute right-4 z-30 flex flex-col items-center gap-2 ${
+            className={`print:hidden absolute right-4 z-30 flex flex-col items-center gap-2 ${
               editorMode !== 'read' ? 'bottom-14 sm:bottom-14' : 'bottom-5'
             }`}
           >
@@ -624,7 +697,7 @@ function FolioWorkspaceShell() {
 
         {/* Compact Bottom Formatting Strip */}
         {!focusMode && editorMode !== 'read' && (
-          <footer className="min-h-11 shrink-0 border-t border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] px-2 sm:px-4 pt-0.5 pb-[max(0.125rem,env(safe-area-inset-bottom))] flex items-center">
+          <footer className="print:hidden min-h-11 shrink-0 border-t border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] px-2 sm:px-4 pt-0.5 pb-[max(0.125rem,env(safe-area-inset-bottom))] flex items-center">
             <div className="flex-1 min-w-0 flex items-center justify-start sm:justify-center gap-1 overflow-x-auto no-scrollbar">
               {QUICK_SNIPPETS.map((item) => (
                 <button
@@ -713,6 +786,24 @@ function FolioWorkspaceShell() {
         onClose={() => setSettingsOpen(false)}
         initialSection={settingsSection}
         initialMobileDetail={settingsDirectDetail}
+        onExportLatex={handleExportLatex}
+        onExportPdf={() => {
+          if (!canUse('pdfExport')) {
+            setProPromptFeature('PDF Export');
+            return;
+          }
+          setSettingsOpen(false);
+          requestAnimationFrame(() => {
+            handleExportPdf();
+          });
+        }}
+      />
+
+      {/* Pro Feature Prompt (shown only when a gated action is attempted) */}
+      <ProFeaturePrompt
+        isOpen={Boolean(proPromptFeature)}
+        featureName={proPromptFeature ?? undefined}
+        onClose={() => setProPromptFeature(null)}
       />
 
       {/* Quiet Toast Feedback */}
@@ -720,7 +811,7 @@ function FolioWorkspaceShell() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#EDEDEC] text-white dark:text-[#0E0F12] text-xs font-medium shadow-lg whitespace-nowrap"
+          className="print:hidden fixed bottom-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#EDEDEC] text-white dark:text-[#0E0F12] text-xs font-medium shadow-lg whitespace-nowrap"
         >
           {toastMessage}
         </div>

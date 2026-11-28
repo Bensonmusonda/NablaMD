@@ -8,6 +8,7 @@ import {
   Cloud,
   Copy,
   Download,
+  FileCode2,
   FileText,
   FolderOpen,
   Layers,
@@ -19,6 +20,7 @@ import {
   Pencil,
   Plus,
   Power,
+  Printer,
   RefreshCw,
   Search,
   Sun,
@@ -60,6 +62,8 @@ interface SettingsModalProps {
   onClose: () => void;
   initialSection?: SettingsSectionId;
   initialMobileDetail?: boolean;
+  onExportLatex?: () => void;
+  onExportPdf?: () => void;
 }
 
 interface SettingsSectionConfig {
@@ -270,6 +274,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   initialSection = 'appearance',
   initialMobileDetail = false,
+  onExportLatex,
+  onExportPdf,
 }) => {
   const {
     user,
@@ -1734,23 +1740,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     title="Export Active Note"
                     description={
                       activeDocument
-                        ? `Download "${activeDocument.title}" as a standalone .md file.`
-                        : 'Open a note to export it as markdown.'
+                        ? `Export "${activeDocument.title}" as Markdown (.md), LaTeX (.tex), or PDF.`
+                        : 'Open a note to export it.'
                     }
+                    stacked
                   >
-                    <button
-                      type="button"
-                      disabled={!activeDocument}
-                      onClick={() => {
-                        if (activeDocument) {
-                          downloadMarkdownFile(activeDocument.title, activeDocument.content);
-                        }
-                      }}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] text-xs font-medium inline-flex items-center gap-2 hover:bg-[#EAEAE6] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#262932] active:scale-[0.98] disabled:opacity-40 whitespace-nowrap transition-all cursor-pointer"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Export (.md)</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!activeDocument}
+                        onClick={() => {
+                          if (activeDocument) {
+                            downloadMarkdownFile(activeDocument.title, activeDocument.content);
+                          }
+                        }}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] text-xs font-medium inline-flex items-center gap-2 hover:bg-[#EAEAE6] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#262932] active:scale-[0.98] disabled:opacity-40 whitespace-nowrap transition-all cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>Markdown (.md)</span>
+                      </button>
+
+                      {onExportLatex && (
+                        <button
+                          type="button"
+                          disabled={!activeDocument}
+                          onClick={onExportLatex}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] text-xs font-medium inline-flex items-center gap-2 hover:bg-[#EAEAE6] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#262932] active:scale-[0.98] disabled:opacity-40 whitespace-nowrap transition-all cursor-pointer"
+                        >
+                          <FileCode2 className="w-4 h-4" />
+                          <span>LaTeX (.tex)</span>
+                        </button>
+                      )}
+
+                      {onExportPdf && (
+                        <button
+                          type="button"
+                          disabled={!activeDocument}
+                          onClick={onExportPdf}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1E2129] text-xs font-medium inline-flex items-center gap-2 hover:bg-[#EAEAE6] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#262932] active:scale-[0.98] disabled:opacity-40 whitespace-nowrap transition-all cursor-pointer"
+                        >
+                          <Printer className="w-4 h-4" />
+                          <span>PDF</span>
+                        </button>
+                      )}
+                    </div>
                   </SettingRow>
                 </SettingSectionBlock>
 

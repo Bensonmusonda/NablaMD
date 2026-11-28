@@ -342,3 +342,102 @@ math-field.nabla-math-field::part(menu-toggle) {
   animation: nabla-stop-orbit 1.15s linear infinite;
   will-change: transform;
 }
+
+/* --- Print / PDF Export Stylesheet --- */
+@page {
+  margin: 18mm 16mm;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .dark,
+  .sepia {
+    color-scheme: light !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+
+  .nabla-app-shell {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+
+  .nabla-app-shell > :not(.nabla-primary-pane) {
+    display: none !important;
+  }
+
+  .nabla-primary-pane,
+  .nabla-print-canvas {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    position: static !important;
+    background: #ffffff !important;
+  }
+
+  .nabla-print-canvas > div {
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .nabla-print-canvas,
+  .nabla-print-canvas p,
+  .nabla-print-canvas li,
+  .nabla-print-canvas h1,
+  .nabla-print-canvas h2,
+  .nabla-print-canvas h3,
+  .nabla-print-canvas h4,
+  .nabla-print-canvas td,
+  .nabla-print-canvas th,
+  .nabla-print-canvas blockquote {
+    color: #111111 !important;
+  }
+
+  .nabla-print-canvas h1,
+  .nabla-print-canvas h2,
+  .nabla-print-canvas h3,
+  .nabla-print-canvas h4 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .nabla-print-canvas pre,
+  .nabla-print-canvas table,
+  .nabla-print-canvas blockquote,
+  .nabla-print-canvas figure,
+  .nabla-print-canvas .katex-display-wrap {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .nabla-print-canvas pre,
+  .nabla-print-canvas code {
+    white-space: pre-wrap !important;
+    word-break: break-word !important;
+  }
+
+  .nabla-print-canvas .katex-display-wrap {
+    overflow: visible !important;
+  }
+
+  .nabla-print-canvas a {
+    color: #1d4ed8 !important;
+    text-decoration: underline !important;
+  }
+}
