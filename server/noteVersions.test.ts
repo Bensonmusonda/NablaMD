@@ -5,20 +5,24 @@ import {
   createInMemoryVersionStore,
   createNoteVersion,
   deleteNoteCascade,
+  deleteNoteVersion,
   listNoteVersions,
   NoteNotFoundError,
   parseCreateVersionBody,
+  parseUpdateVersionBody,
   restoreNoteVersion,
+  setNoteVersionPinned,
   VersionCapReachedError,
+  VersionNotFoundError,
   VersionValidationError,
 } from './noteVersions.ts';
 
-describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', () => {
-  it('enforces Free plan cap of 10 by evicting the oldest AUTO snapshot', async () => {
+describe('noteVersions — per-plan cap, pinning, undo slot, delete/unpin & concurrency', () => {
+  it('enforces Free plan cap of 10: with 10 unpinned snapshots, the 11th save evicts the oldest', async () => {
     const store = createInMemoryVersionStore();
     store.setPlan('userA', 'free');
 
-    for (let i = 1; i <= 15; i += 1) {
+    for (let i = 1; i <= 11; i += 1) {
       store.setNote('userA', {
         id: 'doc1',
         ownerId: 'userA',
@@ -33,21 +37,21 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
       });
       assert.equal(res.skipped, false);
       assert.equal(res.limit, 10);
+      assert.equal(res.version.pinned, false);
       assert.ok(res.count <= 10, `Count ${res.count} exceeded free cap 10`);
-      if (i > 10) {
-        assert.equal(res.evictedCount, 1);
-      }
+      assert.equal(res.evictedCount, i === 11 ? 1 : 0);
     }
 
     const listed = await listNoteVersions(store, { uid: 'userA', docId: 'doc1' });
     assert.equal(listed.count, 10);
-    assert.equal(listed.limit, 10);
-    // Newest 10 (Revision 15 down to Revision 6) should remain
-    assert.equal(listed.versions[0].content, 'Revision 15');
-    assert.equal(listed.versions[9].content, 'Revision 6');
+    assert.equal(listed.cappedCount, 10);
+    assert.equal(listed.pinnedCount, 0);
+    // Newest 10 (Revision 11 down to Revision 2) should remain; Revision 1 was evicted
+    assert.equal(listed.versions[0].content, 'Revision 11');
+    assert.equal(listed.versions[9].content, 'Revision 2');
   });
 
-  it('enforces Pro plan cap of 100 by evicting the oldest AUTO snapshot', async () => {
+  it('enforces Pro plan cap of 100 by evicting the oldest unpinned snapshot', async () => {
     const store = createInMemoryVersionStore();
     store.setPlan('userPro', 'pro');
 
@@ -74,60 +78,47 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
     assert.equal(listed.versions[99].content, 'Pro revision 6');
   });
 
-  it('never evicts pinned (manual) snapshots when making room for new snapshots', async () => {
+  it('pinning policy: unlabeled manual saves are unpinned and evictable, while labeled manual saves are pinned and protected', async () => {
     const store = createInMemoryVersionStore();
     store.setPlan('userA', 'free');
 
-    // Create 3 pinned snapshots first (oldest timestamps!)
-    for (let i = 1; i <= 3; i += 1) {
+    // Save 1 labeled (pinned) snapshot first (oldest!)
+    store.setNote('userA', { id: 'doc1', ownerId: 'userA', title: 'Note', content: 'Labeled v1' });
+    const labeled = await createNoteVersion(store, {
+      uid: 'userA',
+      docId: 'doc1',
+      reason: 'manual',
+      label: 'Milestone 1',
+      nowMs: 1_000,
+    });
+    assert.equal(labeled.version.pinned, true);
+    assert.equal(labeled.version.label, 'Milestone 1');
+
+    // Save 10 unlabeled manual snapshots — all should be unpinned, and the 11th total save evicts the oldest unlabeled one
+    for (let i = 1; i <= 10; i += 1) {
       store.setNote('userA', {
         id: 'doc1',
         ownerId: 'userA',
         title: 'Note',
-        content: `Pinned milestone ${i}`,
+        content: `Unlabeled manual ${i}`,
       });
-      await createNoteVersion(store, {
+      const res = await createNoteVersion(store, {
         uid: 'userA',
         docId: 'doc1',
         reason: 'manual',
-        label: `Milestone ${i}`,
-        nowMs: 1_000 + i * 10,
-      });
-    }
-
-    // Create 12 auto snapshots — should only ever evict older auto snapshots, never pinned ones
-    for (let i = 1; i <= 12; i += 1) {
-      store.setNote('userA', {
-        id: 'doc1',
-        ownerId: 'userA',
-        title: 'Note',
-        content: `Auto edit ${i}`,
-      });
-      await createNoteVersion(store, {
-        uid: 'userA',
-        docId: 'doc1',
-        reason: 'auto',
         nowMs: 2_000 + i * 10,
       });
+      assert.equal(res.version.pinned, false);
+      assert.equal(res.evictedCount, i === 10 ? 1 : 0);
     }
 
     const listed = await listNoteVersions(store, { uid: 'userA', docId: 'doc1' });
     assert.equal(listed.count, 10);
-    assert.equal(listed.pinnedCount, 3);
-
-    const pinnedLabels = listed.versions
-      .filter((v) => v.pinned)
-      .map((v) => v.label)
-      .sort();
-    assert.deepEqual(pinnedLabels, ['Milestone 1', 'Milestone 2', 'Milestone 3']);
-
-    // Remaining 7 auto snapshots should be Auto edit 6..12
-    const autoContents = listed.versions
-      .filter((v) => !v.pinned)
-      .map((v) => v.content);
-    assert.equal(autoContents.length, 7);
-    assert.equal(autoContents[0], 'Auto edit 12');
-    assert.equal(autoContents[6], 'Auto edit 6');
+    assert.equal(listed.pinnedCount, 1);
+    assert.ok(listed.versions.some((v) => v.id === labeled.version.id && v.pinned));
+    assert.ok(!listed.versions.some((v) => v.content === 'Unlabeled manual 1'));
+    assert.ok(listed.versions.some((v) => v.content === 'Unlabeled manual 2'));
+    assert.ok(listed.versions.some((v) => v.content === 'Unlabeled manual 10'));
   });
 
   it('returns 409 VersionCapReachedError when every snapshot is pinned (with upgrade hint on Free)', async () => {
@@ -169,6 +160,7 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
         assert.ok(err instanceof VersionCapReachedError);
         assert.equal(err.status, 409);
         assert.equal(err.upgradeHint, true);
+        assert.ok(err.message.includes('Delete or unpin a version to make room.'));
         assert.ok(err.message.includes(PRO_FEATURE_MESSAGE));
         return true;
       }
@@ -203,6 +195,7 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
           uid: 'userPro',
           docId: 'docPro',
           reason: 'manual',
+          label: 'v101',
         }),
       (err: unknown) => {
         assert.ok(err instanceof VersionCapReachedError);
@@ -212,6 +205,397 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
         return true;
       }
     );
+  });
+
+  it('(a) restore succeeds when history is 10/10 full of pinned snapshots', async () => {
+    const store = createInMemoryVersionStore();
+    store.setPlan('userFree', 'free');
+
+    let firstVersionId = '';
+    for (let i = 1; i <= 10; i += 1) {
+      store.setNote('userFree', {
+        id: 'docFull',
+        ownerId: 'userFree',
+        title: 'Full Note',
+        content: `Pinned content ${i}`,
+      });
+      const res = await createNoteVersion(store, {
+        uid: 'userFree',
+        docId: 'docFull',
+        reason: 'manual',
+        label: `Pin ${i}`,
+        nowMs: 1_000 + i * 10,
+      });
+      if (i === 1) firstVersionId = res.version.id;
+    }
+
+    // Make unsaved edits on top of 10/10 pinned snapshots
+    store.setNote('userFree', {
+      id: 'docFull',
+      ownerId: 'userFree',
+      title: 'Full Note',
+      content: 'Unsaved edits before restore',
+    });
+
+    // Normal save is still blocked with 409
+    await assert.rejects(
+      () =>
+        createNoteVersion(store, {
+          uid: 'userFree',
+          docId: 'docFull',
+          reason: 'manual',
+          label: 'Pin 11',
+        }),
+      VersionCapReachedError
+    );
+
+    // Restore MUST succeed using the reserved undo slot
+    const restored = await restoreNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docFull',
+      versionId: firstVersionId,
+      nowMs: 5_000,
+    });
+
+    assert.equal(restored.restoredVersionId, firstVersionId);
+    assert.equal(restored.content, 'Pinned content 1');
+    assert.equal(restored.skippedPreRestore, false);
+    assert.ok(restored.preRestoreVersion);
+    assert.equal(restored.preRestoreVersion?.reason, 'pre-restore');
+    assert.equal(restored.preRestoreVersion?.content, 'Unsaved edits before restore');
+    assert.equal(restored.preRestoreVersion?.pinned, false);
+    assert.equal(restored.cappedCount, 10);
+    assert.equal(restored.count, 11); // limit + 1
+    assert.equal(restored.hasReservedPreRestore, true);
+
+    const noteAfter = await store.getNote('userFree', 'docFull');
+    assert.equal(noteAfter?.content, 'Pinned content 1');
+
+    // User can undo the restore by restoring the pre-restore snapshot
+    const undone = await restoreNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docFull',
+      versionId: restored.preRestoreVersion!.id,
+      nowMs: 6_000,
+    });
+    assert.equal(undone.content, 'Unsaved edits before restore');
+    assert.equal(undone.count, 11); // Replaced previous pre-restore slot; never exceeds limit + 1
+    assert.equal((await store.getNote('userFree', 'docFull'))?.content, 'Unsaved edits before restore');
+  });
+
+  it('(b) total count never exceeds limit + 1 across repeated restores, and skips identical pre-restore', async () => {
+    const store = createInMemoryVersionStore();
+    store.setPlan('userFree', 'free');
+
+    const pinnedIds: string[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      store.setNote('userFree', {
+        id: 'docRep',
+        ownerId: 'userFree',
+        title: 'Note',
+        content: `Pinned ${i}`,
+      });
+      const created = await createNoteVersion(store, {
+        uid: 'userFree',
+        docId: 'docRep',
+        reason: 'manual',
+        label: `P${i}`,
+        nowMs: 1_000 + i * 10,
+      });
+      pinnedIds.push(created.version.id);
+    }
+
+    // Restoring when note content === latest snapshot skips creating a duplicate pre-restore
+    const skippedRes = await restoreNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docRep',
+      versionId: pinnedIds[0],
+      nowMs: 2_000,
+    });
+    assert.equal(skippedRes.skippedPreRestore, true);
+    assert.equal(skippedRes.preRestoreVersion, null);
+    assert.equal(skippedRes.count, 10);
+    assert.equal((await store.getNote('userFree', 'docRep'))?.content, 'Pinned 1');
+
+    // Perform 6 repeated restores with unique intermediate edits; total must stay <= 11 (limit + 1)
+    for (let r = 1; r <= 6; r += 1) {
+      store.setNote('userFree', {
+        id: 'docRep',
+        ownerId: 'userFree',
+        title: 'Note',
+        content: `Edited before restore #${r}`,
+      });
+      const res = await restoreNoteVersion(store, {
+        uid: 'userFree',
+        docId: 'docRep',
+        versionId: pinnedIds[r % pinnedIds.length],
+        nowMs: 3_000 + r * 100,
+      });
+      assert.equal(res.skippedPreRestore, false);
+      assert.ok(res.count <= 11, `Total count ${res.count} exceeded limit + 1 (11)`);
+      assert.equal(res.count, 11);
+      assert.equal(res.cappedCount, 10);
+      assert.equal(res.pinnedCount, 10);
+      assert.equal(store.getRawVersions('userFree', 'docRep').length, 11);
+      const preRestores = store
+        .getRawVersions('userFree', 'docRep')
+        .filter((v) => v.reason === 'pre-restore');
+      assert.equal(preRestores.length, 1);
+      assert.equal(preRestores[0].content, `Edited before restore #${r}`);
+    }
+  });
+
+  it('(c) deleting a version frees a slot and a following save succeeds', async () => {
+    const store = createInMemoryVersionStore();
+    store.setPlan('userFree', 'free');
+
+    let victimId = '';
+    for (let i = 1; i <= 10; i += 1) {
+      store.setNote('userFree', {
+        id: 'docDel',
+        ownerId: 'userFree',
+        title: 'Note',
+        content: `Milestone ${i}`,
+      });
+      const res = await createNoteVersion(store, {
+        uid: 'userFree',
+        docId: 'docDel',
+        reason: 'manual',
+        label: `M${i}`,
+        nowMs: 1_000 + i * 10,
+      });
+      if (i === 5) victimId = res.version.id;
+    }
+
+    store.setNote('userFree', {
+      id: 'docDel',
+      ownerId: 'userFree',
+      title: 'Note',
+      content: 'Milestone 11',
+    });
+
+    await assert.rejects(
+      () =>
+        createNoteVersion(store, {
+          uid: 'userFree',
+          docId: 'docDel',
+          reason: 'manual',
+          label: 'M11',
+        }),
+      VersionCapReachedError
+    );
+
+    const delRes = await deleteNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docDel',
+      versionId: victimId,
+    });
+    assert.equal(delRes.deletedVersionId, victimId);
+    assert.equal(delRes.count, 9);
+    assert.equal(delRes.pinnedCount, 9);
+
+    const saved = await createNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docDel',
+      reason: 'manual',
+      label: 'M11',
+      nowMs: 5_000,
+    });
+    assert.equal(saved.skipped, false);
+    assert.equal(saved.count, 10);
+    assert.equal(saved.pinnedCount, 10);
+    assert.equal(saved.version.label, 'M11');
+  });
+
+  it('(d) unpinning makes a snapshot evictable, and pinning a reserved pre-restore enforces the cap', async () => {
+    const store = createInMemoryVersionStore();
+    store.setPlan('userFree', 'free');
+
+    const ids: string[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      store.setNote('userFree', {
+        id: 'docUnpin',
+        ownerId: 'userFree',
+        title: 'Note',
+        content: `Pinned ${i}`,
+      });
+      const res = await createNoteVersion(store, {
+        uid: 'userFree',
+        docId: 'docUnpin',
+        reason: 'manual',
+        label: `P${i}`,
+        nowMs: 1_000 + i * 10,
+      });
+      ids.push(res.version.id);
+    }
+
+    // Create a reserved pre-restore snapshot while at 10/10 pinned
+    store.setNote('userFree', {
+      id: 'docUnpin',
+      ownerId: 'userFree',
+      title: 'Note',
+      content: 'Unsaved before restore',
+    });
+    const restored = await restoreNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docUnpin',
+      versionId: ids[0],
+      nowMs: 2_000,
+    });
+    const preRestoreId = restored.preRestoreVersion!.id;
+
+    // Pinning the reserved pre-restore snapshot while 10/10 slots are pinned must fail with 409
+    await assert.rejects(
+      () =>
+        setNoteVersionPinned(store, {
+          uid: 'userFree',
+          docId: 'docUnpin',
+          versionId: preRestoreId,
+          pinned: true,
+        }),
+      VersionCapReachedError
+    );
+
+    // Unpin P3 so it becomes evictable
+    const unpinned = await setNoteVersionPinned(store, {
+      uid: 'userFree',
+      docId: 'docUnpin',
+      versionId: ids[2],
+      pinned: false,
+    });
+    assert.equal(unpinned.version.pinned, false);
+    assert.equal(unpinned.pinnedCount, 9);
+
+    // Next save must evict P3 (the only unpinned capped snapshot) and succeed!
+    store.setNote('userFree', {
+      id: 'docUnpin',
+      ownerId: 'userFree',
+      title: 'Note',
+      content: 'Brand new content after unpin',
+    });
+    const saved = await createNoteVersion(store, {
+      uid: 'userFree',
+      docId: 'docUnpin',
+      reason: 'manual',
+      label: 'P11',
+      nowMs: 3_000,
+    });
+    assert.equal(saved.evictedCount, 1);
+    assert.equal(saved.cappedCount, 10);
+    assert.equal(saved.pinnedCount, 10);
+    assert.equal(saved.count, 11); // 10 capped + 1 reserved pre-restore
+    const remainingIds = store.getRawVersions('userFree', 'docUnpin').map((v) => v.id);
+    assert.ok(!remainingIds.includes(ids[2]), 'Unpinned version P3 should have been evicted');
+    assert.ok(remainingIds.includes(saved.version.id));
+  });
+
+  it('(e) one user cannot delete or pin/unpin another user’s version', async () => {
+    const store = createInMemoryVersionStore();
+    store.setPlan('userA', 'free');
+    store.setPlan('userB', 'free');
+    store.setNote('userA', {
+      id: 'docSecret',
+      ownerId: 'userA',
+      title: 'Private',
+      content: 'Top secret',
+    });
+    const vA = await createNoteVersion(store, {
+      uid: 'userA',
+      docId: 'docSecret',
+      reason: 'manual',
+      label: 'Keep',
+      nowMs: 1_000,
+    });
+
+    await assert.rejects(
+      () => deleteNoteVersion(store, { uid: 'userB', docId: 'docSecret', versionId: vA.version.id }),
+      NoteNotFoundError
+    );
+    await assert.rejects(
+      () =>
+        setNoteVersionPinned(store, {
+          uid: 'userB',
+          docId: 'docSecret',
+          versionId: vA.version.id,
+          pinned: false,
+        }),
+      NoteNotFoundError
+    );
+
+    // Also test missing versionId on userA's own note
+    await assert.rejects(
+      () => deleteNoteVersion(store, { uid: 'userA', docId: 'docSecret', versionId: 'ver_missing' }),
+      VersionNotFoundError
+    );
+
+    // Verify userA's version is completely untouched
+    const raw = store.getRawVersions('userA', 'docSecret');
+    assert.equal(raw.length, 1);
+    assert.equal(raw[0].id, vA.version.id);
+    assert.equal(raw[0].pinned, true);
+  });
+
+  it('(f) concurrent saves and deletes cannot exceed the cap', async () => {
+    const store = createInMemoryVersionStore({ yieldDelayMs: 2 });
+    store.setPlan('userA', 'free');
+
+    // Seed 5 initial versions
+    const seededIds: string[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      store.setNote('userA', {
+        id: 'docConc',
+        ownerId: 'userA',
+        title: 'Concurrent Note',
+        content: `Seed ${i}`,
+      });
+      const r = await createNoteVersion(store, {
+        uid: 'userA',
+        docId: 'docConc',
+        reason: 'auto',
+        nowMs: 1_000 + i * 10,
+      });
+      seededIds.push(r.version.id);
+    }
+
+    // Launch 20 concurrent saves mixed with deletes of seeded versions
+    const tasks: Array<Promise<unknown>> = [];
+    for (let i = 1; i <= 20; i += 1) {
+      tasks.push(
+        (async () => {
+          store.setNote('userA', {
+            id: 'docConc',
+            ownerId: 'userA',
+            title: 'Concurrent Note',
+            content: `Concurrent body #${i}`,
+          });
+          const res = await createNoteVersion(store, {
+            uid: 'userA',
+            docId: 'docConc',
+            reason: i % 2 === 0 ? 'manual' : 'auto',
+          });
+          assert.ok(res.cappedCount <= 10, `Observed cappedCount ${res.cappedCount} > 10`);
+          assert.ok(res.count <= 10, `Observed count ${res.count} > 10`);
+        })()
+      );
+      if (i <= seededIds.length) {
+        const targetId = seededIds[i - 1];
+        tasks.push(
+          deleteNoteVersion(store, {
+            uid: 'userA',
+            docId: 'docConc',
+            versionId: targetId,
+          }).catch((err) => {
+            // Acceptable if already evicted by a concurrent save
+            if (!(err instanceof VersionNotFoundError)) throw err;
+          })
+        );
+      }
+    }
+
+    await Promise.all(tasks);
+
+    const finalVersions = store.getRawVersions('userA', 'docConc');
+    assert.ok(finalVersions.length <= 10, `Final count ${finalVersions.length} exceeded free cap 10`);
   });
 
   it('skips duplicate snapshots when content hash matches the latest snapshot', async () => {
@@ -233,7 +617,6 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
     assert.equal(first.skipped, false);
     assert.equal(first.count, 1);
 
-    // Spam 20 identical requests — none should create a snapshot or burn the cap
     for (let i = 0; i < 20; i += 1) {
       const dup = await createNoteVersion(store, {
         uid: 'userA',
@@ -250,83 +633,7 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
     assert.equal(store.getRawVersions('userA', 'doc1').length, 1);
   });
 
-  it('prevents concurrent snapshot requests from exceeding the cap', async () => {
-    const store = createInMemoryVersionStore({ yieldDelayMs: 2 });
-    store.setPlan('userA', 'free');
-
-    // Launch 25 concurrent snapshot requests where note content mutates between ticks
-    let seq = 0;
-    const tasks = Array.from({ length: 25 }, async (_, idx) => {
-      seq += 1;
-      store.setNote('userA', {
-        id: 'doc1',
-        ownerId: 'userA',
-        title: 'Concurrent Note',
-        content: `Concurrent body #${idx}-${seq}`,
-      });
-      return createNoteVersion(store, {
-        uid: 'userA',
-        docId: 'doc1',
-        reason: 'auto',
-      });
-    });
-
-    const results = await Promise.all(tasks);
-    for (const r of results) {
-      assert.ok(r.count <= 10, `Concurrent request observed count ${r.count} > 10`);
-    }
-
-    const finalVersions = store.getRawVersions('userA', 'doc1');
-    assert.ok(finalVersions.length <= 10, `Final count ${finalVersions.length} exceeded free cap 10`);
-  });
-
-  it('saves a pre-restore snapshot first and restores old content atomically', async () => {
-    const store = createInMemoryVersionStore();
-    store.setPlan('userA', 'free');
-
-    store.setNote('userA', {
-      id: 'doc1',
-      ownerId: 'userA',
-      title: 'Note',
-      content: 'Version 1 content',
-    });
-    const v1 = await createNoteVersion(store, {
-      uid: 'userA',
-      docId: 'doc1',
-      reason: 'manual',
-      label: 'v1',
-      nowMs: 1_000,
-    });
-
-    // User edits the note afterwards without manually saving
-    store.setNote('userA', {
-      id: 'doc1',
-      ownerId: 'userA',
-      title: 'Note',
-      content: 'Current unsaved edits',
-    });
-
-    const restored = await restoreNoteVersion(store, {
-      uid: 'userA',
-      docId: 'doc1',
-      versionId: v1.version.id,
-      nowMs: 2_000,
-    });
-
-    assert.equal(restored.restoredVersionId, v1.version.id);
-    assert.equal(restored.content, 'Version 1 content');
-    assert.equal(restored.skippedPreRestore, false);
-    assert.ok(restored.preRestoreVersion);
-    assert.equal(restored.preRestoreVersion?.reason, 'pre-restore');
-    assert.equal(restored.preRestoreVersion?.content, 'Current unsaved edits');
-    assert.equal(restored.preRestoreVersion?.pinned, false);
-
-    // Note content in store is now Version 1 content
-    const noteNow = await store.getNote('userA', 'doc1');
-    assert.equal(noteNow?.content, 'Version 1 content');
-  });
-
-  it('rejects unknown/oversized request body fields and missing or cross-user notes', async () => {
+  it('validates create and patch request bodies strictly and rejects missing/cross-user notes', async () => {
     assert.throws(
       () => parseCreateVersionBody({ reason: 'manual', content: 'spoofed payload' }),
       VersionValidationError
@@ -339,7 +646,6 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
       () => parseCreateVersionBody({ reason: 'manual', label: 'x'.repeat(81) }),
       VersionValidationError
     );
-    // Auto reason ignores custom label so clients cannot spoof pinned labels
     assert.deepEqual(parseCreateVersionBody({ reason: 'auto', label: 'Spoofed pin' }), {
       reason: 'auto',
     });
@@ -347,6 +653,15 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
       reason: 'manual',
       label: 'Checkpoint 1',
     });
+
+    assert.deepEqual(parseUpdateVersionBody({ pinned: true }), { pinned: true });
+    assert.deepEqual(parseUpdateVersionBody({ pinned: false }), { pinned: false });
+    assert.throws(() => parseUpdateVersionBody({ pinned: 'true' }), VersionValidationError);
+    assert.throws(
+      () => parseUpdateVersionBody({ pinned: true, label: 'hack' }),
+      VersionValidationError
+    );
+    assert.throws(() => parseUpdateVersionBody({}), VersionValidationError);
 
     const store = createInMemoryVersionStore();
     store.setNote('userA', {
@@ -370,7 +685,13 @@ describe('noteVersions — per-plan cap, pinning, deduplication & concurrency', 
     const store = createInMemoryVersionStore();
     store.setPlan('userA', 'free');
     store.setNote('userA', { id: 'doc1', ownerId: 'userA', title: 'Note', content: 'v1' });
-    await createNoteVersion(store, { uid: 'userA', docId: 'doc1', reason: 'manual', nowMs: 100 });
+    await createNoteVersion(store, {
+      uid: 'userA',
+      docId: 'doc1',
+      reason: 'manual',
+      label: 'v1',
+      nowMs: 100,
+    });
     store.setNote('userA', { id: 'doc1', ownerId: 'userA', title: 'Note', content: 'v2' });
     await createNoteVersion(store, { uid: 'userA', docId: 'doc1', reason: 'auto', nowMs: 200 });
 

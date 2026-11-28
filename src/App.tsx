@@ -200,6 +200,7 @@ function FolioWorkspaceShell() {
   );
   const [settingsDirectDetail, setSettingsDirectDetail] = useState(false);
   const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
+  const [autoSnapshotResetTick, setAutoSnapshotResetTick] = useState(0);
   const [focusMode, setFocusMode] = useState(false);
   const [aiPaneOpen, setAiPaneOpen] = useState(false);
   const [pinnedAiSelection, setPinnedAiSelection] = useState<EditorSelectionSnapshot | null>(null);
@@ -216,6 +217,7 @@ function FolioWorkspaceShell() {
     docId: activeDocument?.id,
     content: activeDocument?.content,
     flushDocumentNow,
+    baselineResetTick: autoSnapshotResetTick,
   });
 
   const handleQuickSaveVersion = React.useCallback(async () => {
@@ -884,7 +886,10 @@ function FolioWorkspaceShell() {
         docTitle={activeDocument?.title ?? 'Untitled Note'}
         isSignedInVerified={Boolean(user?.emailVerified)}
         onFlushBeforeSnapshot={flushDocumentNow}
-        onRestoredContent={applyRestoredDocumentContent}
+        onRestoredContent={(docId, content) => {
+          setAutoSnapshotResetTick((t) => t + 1);
+          applyRestoredDocumentContent(docId, content);
+        }}
         onShowToast={showToast}
       />
 

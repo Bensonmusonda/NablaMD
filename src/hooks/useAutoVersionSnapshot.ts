@@ -43,17 +43,21 @@ function isMeaningfulContentChange(previous: string, current: string): boolean {
 }
 
 /**
- * Automatically creates a server-side 'auto' version snapshot at most once per
- * 10 minutes of active editing when a note's content has changed meaningfully.
+ * Automatically creates a server-side 'auto' version snapshot when a note's content
+ * changes meaningfully (>= 40 changed chars or >= 2 line delta) and typing pauses for 4s.
+ * The first meaningful edit in a session snapshots after 4s idle; subsequent auto
+ * snapshots for the same note are throttled to at most once every 10 minutes.
  */
 export function useAutoVersionSnapshot(params: {
   enabled: boolean;
   docId: string | undefined;
   content: string | undefined;
   flushDocumentNow: (docId: string) => Promise<void>;
+  baselineResetTick?: number;
 }): void {
-  const { enabled, docId, content, flushDocumentNow } = params;
+  const { enabled, docId, content, flushDocumentNow, baselineResetTick = 0 } = params;
   const stateByDocRef = useRef<Map<string, DocAutoState>>(new Map());
+  const lastResetTickRef = useRef<number>(baselineResetTick);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -68,10 +72,19 @@ export function useAutoVersionSnapshot(params: {
 
     const now = Date.now();
     let docState = stateByDocRef.current.get(docId);
+
+    if (baselineResetTick !== lastResetTickRef.current) {
+      lastResetTickRef.current = baselineResetTick;
+      if (docState) {
+        docState.baselineContent = content;
+        return;
+      }
+    }
+
     if (!docState) {
       docState = {
         baselineContent: content,
-        lastSnapshotAt: now,
+        lastSnapshotAt: 0,
         inFlight: false,
       };
       stateByDocRef.current.set(docId, docState);
@@ -82,7 +95,7 @@ export function useAutoVersionSnapshot(params: {
       return;
     }
 
-    const elapsed = now - docState.lastSnapshotAt;
+    const elapsed = docState.lastSnapshotAt === 0 ? AUTO_SNAPSHOT_INTERVAL_MS : now - docState.lastSnapshotAt;
     const waitMs =
       elapsed >= AUTO_SNAPSHOT_INTERVAL_MS
         ? AUTO_SNAPSHOT_IDLE_MS
@@ -117,5 +130,5 @@ export function useAutoVersionSnapshot(params: {
         timerRef.current = null;
       }
     };
-  }, [content, docId, enabled, flushDocumentNow]);
+  }, [baselineResetTick, content, docId, enabled, flushDocumentNow]);
 }

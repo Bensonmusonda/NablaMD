@@ -25,7 +25,9 @@ export interface ListNoteVersionsResponse {
   plan: PlanId;
   limit: number;
   count: number;
+  cappedCount: number;
   pinnedCount: number;
+  hasReservedPreRestore: boolean;
   versions: NoteVersion[];
 }
 
@@ -35,7 +37,9 @@ export interface CreateNoteVersionResponse {
   version: NoteVersion;
   evictedCount: number;
   count: number;
+  cappedCount: number;
   pinnedCount: number;
+  hasReservedPreRestore: boolean;
   limit: number;
   plan: PlanId;
 }
@@ -47,7 +51,30 @@ export interface RestoreNoteVersionResponse {
   skippedPreRestore: boolean;
   evictedCount: number;
   count: number;
+  cappedCount: number;
   pinnedCount: number;
+  hasReservedPreRestore: boolean;
+  limit: number;
+  plan: PlanId;
+}
+
+export interface DeleteNoteVersionResponse {
+  deletedVersionId: string;
+  count: number;
+  cappedCount: number;
+  pinnedCount: number;
+  hasReservedPreRestore: boolean;
+  limit: number;
+  plan: PlanId;
+}
+
+export interface UpdateNoteVersionPinnedResponse {
+  version: NoteVersion;
+  evictedCount: number;
+  count: number;
+  cappedCount: number;
+  pinnedCount: number;
+  hasReservedPreRestore: boolean;
   limit: number;
   plan: PlanId;
 }
@@ -192,6 +219,55 @@ export async function restoreNoteVersionSnapshot(
   }
 
   return (await res.json()) as RestoreNoteVersionResponse;
+}
+
+export async function deleteNoteVersionSnapshot(
+  docId: string,
+  versionId: string
+): Promise<DeleteNoteVersionResponse> {
+  const token = await getVerifiedAuthToken();
+  const res = await fetch(
+    `/api/notes/${encodeURIComponent(docId)}/versions/${encodeURIComponent(versionId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    }
+  );
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res, 'Unable to delete version.');
+  }
+
+  return (await res.json()) as DeleteNoteVersionResponse;
+}
+
+export async function setNoteVersionPinnedSnapshot(
+  docId: string,
+  versionId: string,
+  pinned: boolean
+): Promise<UpdateNoteVersionPinnedResponse> {
+  const token = await getVerifiedAuthToken();
+  const res = await fetch(
+    `/api/notes/${encodeURIComponent(docId)}/versions/${encodeURIComponent(versionId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ pinned }),
+    }
+  );
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res, 'Unable to update pin status.');
+  }
+
+  return (await res.json()) as UpdateNoteVersionPinnedResponse;
 }
 
 export async function deleteNoteCascadeOnServer(

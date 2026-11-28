@@ -96,7 +96,7 @@ export class VersionCapReachedError extends Error {
   upgradeHint: boolean;
 
   constructor(params: { plan: PlanId; limit: number; pinnedCount: number }) {
-    const base = `Version history limit reached (${params.pinnedCount}/${params.limit} pinned snapshots). Pinned versions are never auto-deleted.`;
+    const base = `Version history limit reached (${params.pinnedCount}/${params.limit} pinned snapshots). Delete or unpin a version to make room.`;
     const message = params.plan === 'free' ? `${base} ${PRO_FEATURE_MESSAGE}` : base;
     super(message);
     this.name = 'VersionCapReachedError';
@@ -229,6 +229,27 @@ export function parseCreateVersionBody(raw: unknown): {
   return { reason };
 }
 
+/**
+ * Strictly validates the PATCH /api/notes/:docId/versions/:versionId request body.
+ * Only `{ pinned: boolean }` is accepted.
+ */
+export function parseUpdateVersionBody(raw: unknown): { pinned: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new VersionValidationError('Request body must be a JSON object with { pinned: boolean }.');
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 1 || keys[0] !== 'pinned') {
+    throw new VersionValidationError('Only the boolean field "pinned" may be updated.');
+  }
+  if (typeof obj.pinned !== 'boolean') {
+    throw new VersionValidationError('Field "pinned" must be a boolean.');
+  }
+
+  return { pinned: obj.pinned };
+}
+
 // --- Storage Adapter Abstraction (Firestore Admin SDK in prod, In-Memory Mutex in tests) ---
 
 export interface VersionTransactionContext {
@@ -236,6 +257,7 @@ export interface VersionTransactionContext {
   getNote(uid: string, docId: string): Promise<NoteDocumentRecord | null>;
   listVersionsAsc(uid: string, docId: string): Promise<NoteVersionRecord[]>;
   createVersion(uid: string, docId: string, record: NoteVersionRecord): void;
+  updateVersionPinned(uid: string, docId: string, versionId: string, pinned: boolean): void;
   deleteVersion(uid: string, docId: string, versionId: string): void;
   updateNoteContent(uid: string, docId: string, content: string): void;
 }
@@ -279,7 +301,7 @@ function parseVersionDoc(
   const content = typeof data.content === 'string' ? data.content : '';
   const reason = parseStoredReason(data.reason);
   const createdAtMs = parseTimestampMs(data.createdAtMs ?? data.createdAt, 0);
-  const pinned = typeof data.pinned === 'boolean' ? data.pinned : reason === 'manual';
+  const pinned = typeof data.pinned === 'boolean' ? data.pinned : false;
   const label =
     typeof data.label === 'string' && data.label.trim().length > 0
       ? data.label.trim().slice(0, AI_LIMITS_CONFIG.versions.maxLabelChars)
@@ -368,6 +390,16 @@ export function createFirestoreVersionStore(): VersionStoreAdapter {
               createdAtMs: record.createdAtMs,
               createdAt: FieldValue.serverTimestamp(),
             });
+          },
+          updateVersionPinned(uid: string, docId: string, versionId: string, pinned: boolean): void {
+            const ref = db
+              .collection('users')
+              .doc(uid)
+              .collection('documents')
+              .doc(docId)
+              .collection('versions')
+              .doc(versionId);
+            fsTx.update(ref, { pinned });
           },
           deleteVersion(uid: string, docId: string, versionId: string): void {
             const ref = db
@@ -464,7 +496,9 @@ export interface CreateVersionResult {
   version: NoteVersionPublic;
   evictedCount: number;
   count: number;
+  cappedCount: number;
   pinnedCount: number;
+  hasReservedPreRestore: boolean;
   limit: number;
   plan: PlanId;
 }
@@ -473,7 +507,9 @@ export interface ListVersionsResult {
   plan: PlanId;
   limit: number;
   count: number;
+  cappedCount: number;
   pinnedCount: number;
+  hasReservedPreRestore: boolean;
   versions: NoteVersionPublic[];
 }
 
@@ -484,9 +520,72 @@ export interface RestoreVersionResult {
   skippedPreRestore: boolean;
   evictedCount: number;
   count: number;
+  cappedCount: number;
   pinnedCount: number;
+  hasReservedPreRestore: boolean;
   limit: number;
   plan: PlanId;
+}
+
+export interface DeleteVersionResult {
+  deletedVersionId: string;
+  count: number;
+  cappedCount: number;
+  pinnedCount: number;
+  hasReservedPreRestore: boolean;
+  limit: number;
+  plan: PlanId;
+}
+
+export interface UpdateVersionPinnedResult {
+  version: NoteVersionPublic;
+  evictedCount: number;
+  count: number;
+  cappedCount: number;
+  pinnedCount: number;
+  hasReservedPreRestore: boolean;
+  limit: number;
+  plan: PlanId;
+}
+
+/**
+ * Separates at most ONE newest unpinned 'pre-restore' snapshot into a reserved undo slot
+ * outside the per-plan cap. All other snapshots belong to the plan-capped pool.
+ * Guarantees total stored versions never exceed limit + 1.
+ */
+function partitionVersions(existingAsc: NoteVersionRecord[]): {
+  reservedPreRestore: NoteVersionRecord | null;
+  cappedAsc: NoteVersionRecord[];
+} {
+  let reservedIdx = -1;
+  for (let i = existingAsc.length - 1; i >= 0; i -= 1) {
+    if (existingAsc[i].reason === 'pre-restore' && !existingAsc[i].pinned) {
+      reservedIdx = i;
+      break;
+    }
+  }
+  if (reservedIdx === -1) {
+    return { reservedPreRestore: null, cappedAsc: existingAsc };
+  }
+  return {
+    reservedPreRestore: existingAsc[reservedIdx],
+    cappedAsc: existingAsc.filter((_, idx) => idx !== reservedIdx),
+  };
+}
+
+function summarizeCounts(versionsAsc: NoteVersionRecord[]): {
+  count: number;
+  cappedCount: number;
+  pinnedCount: number;
+  hasReservedPreRestore: boolean;
+} {
+  const { reservedPreRestore, cappedAsc } = partitionVersions(versionsAsc);
+  return {
+    count: versionsAsc.length,
+    cappedCount: cappedAsc.length,
+    pinnedCount: cappedAsc.filter((v) => v.pinned).length,
+    hasReservedPreRestore: reservedPreRestore !== null,
+  };
 }
 
 function planEvictionAndCreate(params: {
@@ -495,7 +594,7 @@ function planEvictionAndCreate(params: {
   note: NoteDocumentRecord;
   existingAsc: NoteVersionRecord[];
   plan: PlanId;
-  reason: StoredVersionReason;
+  reason: ClientVersionReason;
   label?: string;
   nowMs: number;
 }): {
@@ -503,14 +602,17 @@ function planEvictionAndCreate(params: {
   version: NoteVersionRecord;
   evictedCount: number;
   nextCount: number;
+  nextCappedCount: number;
   nextPinnedCount: number;
+  hasReservedPreRestore: boolean;
   limit: number;
 } {
   const { tx, uid, note, existingAsc, plan, reason, label, nowMs } = params;
   const limit = getLimit(plan, 'versionsPerNote');
   const contentHash = hashVersionContent(note.content);
   const latest = existingAsc.length > 0 ? existingAsc[existingAsc.length - 1] : null;
-  const currentPinnedCount = existingAsc.filter((v) => v.pinned).length;
+  const { reservedPreRestore, cappedAsc } = partitionVersions(existingAsc);
+  const currentPinnedCount = cappedAsc.filter((v) => v.pinned).length;
 
   // Skip identical content compared to the latest snapshot so spam cannot burn the cap
   if (latest && latest.contentHash === contentHash) {
@@ -519,16 +621,22 @@ function planEvictionAndCreate(params: {
       version: latest,
       evictedCount: 0,
       nextCount: existingAsc.length,
+      nextCappedCount: cappedAsc.length,
       nextPinnedCount: currentPinnedCount,
+      hasReservedPreRestore: reservedPreRestore !== null,
       limit,
     };
   }
 
-  const pinned = reason === 'manual';
-  const neededEvictions = existingAsc.length >= limit ? existingAsc.length - limit + 1 : 0;
-  const evictableAuto = existingAsc.filter((v) => !v.pinned);
+  // Only manual saves WITH a non-empty label are pinned by default.
+  // Unlabeled manual saves and all auto/AI snapshots are unpinned and evictable (oldest first).
+  const trimmedLabel = reason === 'manual' && label ? label.trim() : '';
+  const pinned = reason === 'manual' && trimmedLabel.length > 0;
 
-  if (neededEvictions > 0 && evictableAuto.length < neededEvictions) {
+  const neededEvictions = cappedAsc.length >= limit ? cappedAsc.length - limit + 1 : 0;
+  const evictable = cappedAsc.filter((v) => !v.pinned);
+
+  if (neededEvictions > 0 && evictable.length < neededEvictions) {
     throw new VersionCapReachedError({
       plan,
       limit,
@@ -536,7 +644,7 @@ function planEvictionAndCreate(params: {
     });
   }
 
-  const toDelete = evictableAuto.slice(0, neededEvictions);
+  const toDelete = evictable.slice(0, neededEvictions);
   for (const old of toDelete) {
     tx.deleteVersion(uid, note.id, old.id);
   }
@@ -544,8 +652,8 @@ function planEvictionAndCreate(params: {
   // Ensure monotonic createdAtMs even if two saves occur in the same millisecond
   const monotonicCreatedAtMs = latest ? Math.max(nowMs, latest.createdAtMs + 1) : nowMs;
   const finalLabel =
-    reason === 'manual' && label && label.trim().length > 0
-      ? label.trim().slice(0, AI_LIMITS_CONFIG.versions.maxLabelChars)
+    trimmedLabel.length > 0
+      ? trimmedLabel.slice(0, AI_LIMITS_CONFIG.versions.maxLabelChars)
       : DEFAULT_REASON_LABELS[reason];
 
   const newRecord: NoteVersionRecord = {
@@ -563,7 +671,8 @@ function planEvictionAndCreate(params: {
 
   tx.createVersion(uid, note.id, newRecord);
 
-  const nextCount = existingAsc.length - toDelete.length + 1;
+  const nextCappedCount = cappedAsc.length - toDelete.length + 1;
+  const nextCount = nextCappedCount + (reservedPreRestore ? 1 : 0);
   const nextPinnedCount = currentPinnedCount + (pinned ? 1 : 0);
 
   return {
@@ -571,7 +680,9 @@ function planEvictionAndCreate(params: {
     version: newRecord,
     evictedCount: toDelete.length,
     nextCount,
+    nextCappedCount,
     nextPinnedCount,
+    hasReservedPreRestore: reservedPreRestore !== null,
     limit,
   };
 }
@@ -621,7 +732,9 @@ export async function createNoteVersion(
       version: toPublicVersion(result.version),
       evictedCount: result.evictedCount,
       count: result.nextCount,
+      cappedCount: result.nextCappedCount,
       pinnedCount: result.nextPinnedCount,
+      hasReservedPreRestore: result.hasReservedPreRestore,
       limit: result.limit,
       plan,
     };
@@ -639,7 +752,7 @@ export async function listNoteVersions(
     throw new VersionValidationError('Invalid note identifier.');
   }
 
-  const [plan, note, versions] = await Promise.all([
+  const [plan, note, versionsDesc] = await Promise.all([
     store.getPlan(params.uid),
     store.getNote(params.uid, params.docId),
     store.listVersionsDesc(params.uid, params.docId),
@@ -650,20 +763,24 @@ export async function listNoteVersions(
   }
 
   const limit = getLimit(plan, 'versionsPerNote');
-  const pinnedCount = versions.filter((v) => v.pinned).length;
+  const summary = summarizeCounts(sortVersionsAsc(versionsDesc));
 
   return {
     plan,
     limit,
-    count: versions.length,
-    pinnedCount,
-    versions: versions.map(toPublicVersion),
+    count: summary.count,
+    cappedCount: summary.cappedCount,
+    pinnedCount: summary.pinnedCount,
+    hasReservedPreRestore: summary.hasReservedPreRestore,
+    versions: versionsDesc.map(toPublicVersion),
   };
 }
 
 /**
- * Atomically saves a 'pre-restore' snapshot of the note's current content first,
+ * Atomically saves a 'pre-restore' snapshot in the reserved undo slot (outside the plan cap,
+ * replacing any previous unpinned pre-restore snapshot so total never exceeds limit + 1),
  * then writes the chosen historical version's content back to the note.
+ * Restore is NEVER blocked by the plan cap.
  */
 export async function restoreNoteVersion(
   store: VersionStoreAdapter,
@@ -693,31 +810,215 @@ export async function restoreNoteVersion(
     }
 
     const target = existingAsc.find((v) => v.id === params.versionId);
-    if (!target) {
+    if (!target || target.ownerId !== params.uid) {
       throw new VersionNotFoundError();
     }
 
-    const preRestore = planEvictionAndCreate({
-      tx,
-      uid: params.uid,
-      note,
-      existingAsc,
-      plan,
-      reason: 'pre-restore',
-      nowMs: params.nowMs ?? Date.now(),
-    });
+    const limit = getLimit(plan, 'versionsPerNote');
+    const contentHash = hashVersionContent(note.content);
+    const latest = existingAsc.length > 0 ? existingAsc[existingAsc.length - 1] : null;
+    const { reservedPreRestore, cappedAsc } = partitionVersions(existingAsc);
 
+    // If current note content is already identical to the latest snapshot, skip creating a duplicate.
+    if (latest && latest.contentHash === contentHash) {
+      tx.updateNoteContent(params.uid, params.docId, target.content);
+      return {
+        restoredVersionId: target.id,
+        content: target.content,
+        preRestoreVersion: null,
+        skippedPreRestore: true,
+        evictedCount: 0,
+        count: existingAsc.length,
+        cappedCount: cappedAsc.length,
+        pinnedCount: cappedAsc.filter((v) => v.pinned).length,
+        hasReservedPreRestore: reservedPreRestore !== null,
+        limit,
+        plan,
+      };
+    }
+
+    // Replace any existing unpinned 'pre-restore' snapshot(s) in the reserved undo slot.
+    // Pinned versions (including a user-pinned pre-restore) are NEVER auto-deleted.
+    const oldUnpinnedPreRestores = existingAsc.filter(
+      (v) => v.reason === 'pre-restore' && !v.pinned
+    );
+    for (const old of oldUnpinnedPreRestores) {
+      tx.deleteVersion(params.uid, params.docId, old.id);
+    }
+
+    const nowMs = params.nowMs ?? Date.now();
+    const monotonicCreatedAtMs = latest ? Math.max(nowMs, latest.createdAtMs + 1) : nowMs;
+    const preRestoreRecord: NoteVersionRecord = {
+      id: makeVersionId(),
+      ownerId: params.uid,
+      docId: note.id,
+      title: note.title.slice(0, 160) || 'Untitled Note',
+      content: note.content.slice(0, 250_000),
+      contentHash,
+      reason: 'pre-restore',
+      label: DEFAULT_REASON_LABELS['pre-restore'],
+      pinned: false,
+      createdAtMs: monotonicCreatedAtMs,
+    };
+
+    tx.createVersion(params.uid, params.docId, preRestoreRecord);
     tx.updateNoteContent(params.uid, params.docId, target.content);
+
+    const remainingCapped = cappedAsc.filter(
+      (v) => !(v.reason === 'pre-restore' && !v.pinned)
+    );
+    const nextCappedCount = remainingCapped.length;
+    const nextCount = nextCappedCount + 1;
+    const nextPinnedCount = remainingCapped.filter((v) => v.pinned).length;
 
     return {
       restoredVersionId: target.id,
       content: target.content,
-      preRestoreVersion: preRestore.skipped ? null : toPublicVersion(preRestore.version),
-      skippedPreRestore: preRestore.skipped,
-      evictedCount: preRestore.evictedCount,
-      count: preRestore.nextCount,
-      pinnedCount: preRestore.nextPinnedCount,
-      limit: preRestore.limit,
+      preRestoreVersion: toPublicVersion(preRestoreRecord),
+      skippedPreRestore: false,
+      evictedCount: oldUnpinnedPreRestores.length,
+      count: nextCount,
+      cappedCount: nextCappedCount,
+      pinnedCount: nextPinnedCount,
+      hasReservedPreRestore: true,
+      limit,
+      plan,
+    };
+  });
+}
+
+/**
+ * Transactionally deletes a single version snapshot belonging to the caller.
+ */
+export async function deleteNoteVersion(
+  store: VersionStoreAdapter,
+  params: { uid: string; docId: string; versionId: string }
+): Promise<DeleteVersionResult> {
+  if (!SAFE_DOC_ID_RE.test(params.docId)) {
+    throw new VersionValidationError('Invalid note identifier.');
+  }
+  if (!SAFE_VERSION_ID_RE.test(params.versionId)) {
+    throw new VersionValidationError('Invalid version identifier.');
+  }
+
+  return store.runTransaction(async (tx) => {
+    const [plan, note, existingAsc] = await Promise.all([
+      tx.getPlan(params.uid),
+      tx.getNote(params.uid, params.docId),
+      tx.listVersionsAsc(params.uid, params.docId),
+    ]);
+
+    if (!note || note.ownerId !== params.uid) {
+      throw new NoteNotFoundError();
+    }
+
+    const target = existingAsc.find((v) => v.id === params.versionId);
+    if (!target || target.ownerId !== params.uid) {
+      throw new VersionNotFoundError();
+    }
+
+    tx.deleteVersion(params.uid, params.docId, target.id);
+
+    const remainingAsc = existingAsc.filter((v) => v.id !== target.id);
+    const summary = summarizeCounts(remainingAsc);
+    const limit = getLimit(plan, 'versionsPerNote');
+
+    return {
+      deletedVersionId: target.id,
+      count: summary.count,
+      cappedCount: summary.cappedCount,
+      pinnedCount: summary.pinnedCount,
+      hasReservedPreRestore: summary.hasReservedPreRestore,
+      limit,
+      plan,
+    };
+  });
+}
+
+/**
+ * Transactionally pins or unpins a single version snapshot belonging to the caller.
+ * If pinning promotes a reserved 'pre-restore' snapshot into the plan-capped pool,
+ * enforces the plan cap (evicting the oldest unpinned snapshot or returning 409 if all are pinned).
+ */
+export async function setNoteVersionPinned(
+  store: VersionStoreAdapter,
+  params: { uid: string; docId: string; versionId: string; pinned: boolean }
+): Promise<UpdateVersionPinnedResult> {
+  if (!SAFE_DOC_ID_RE.test(params.docId)) {
+    throw new VersionValidationError('Invalid note identifier.');
+  }
+  if (!SAFE_VERSION_ID_RE.test(params.versionId)) {
+    throw new VersionValidationError('Invalid version identifier.');
+  }
+
+  return store.runTransaction(async (tx) => {
+    const [plan, note, existingAsc] = await Promise.all([
+      tx.getPlan(params.uid),
+      tx.getNote(params.uid, params.docId),
+      tx.listVersionsAsc(params.uid, params.docId),
+    ]);
+
+    if (!note || note.ownerId !== params.uid) {
+      throw new NoteNotFoundError();
+    }
+
+    const target = existingAsc.find((v) => v.id === params.versionId);
+    if (!target || target.ownerId !== params.uid) {
+      throw new VersionNotFoundError();
+    }
+
+    const limit = getLimit(plan, 'versionsPerNote');
+    if (target.pinned === params.pinned) {
+      const summary = summarizeCounts(existingAsc);
+      return {
+        version: toPublicVersion(target),
+        evictedCount: 0,
+        count: summary.count,
+        cappedCount: summary.cappedCount,
+        pinnedCount: summary.pinnedCount,
+        hasReservedPreRestore: summary.hasReservedPreRestore,
+        limit,
+        plan,
+      };
+    }
+
+    const { reservedPreRestore, cappedAsc } = partitionVersions(existingAsc);
+    let evictedIds = new Set<string>();
+
+    // Pinning the reserved 'pre-restore' undo snapshot moves it into the plan-capped pool.
+    if (params.pinned && reservedPreRestore && reservedPreRestore.id === target.id) {
+      const neededEvictions = cappedAsc.length >= limit ? cappedAsc.length - limit + 1 : 0;
+      const evictable = cappedAsc.filter((v) => !v.pinned);
+      if (neededEvictions > 0 && evictable.length < neededEvictions) {
+        throw new VersionCapReachedError({
+          plan,
+          limit,
+          pinnedCount: cappedAsc.filter((v) => v.pinned).length,
+        });
+      }
+      const toDelete = evictable.slice(0, neededEvictions);
+      for (const old of toDelete) {
+        tx.deleteVersion(params.uid, params.docId, old.id);
+        evictedIds.add(old.id);
+      }
+    }
+
+    tx.updateVersionPinned(params.uid, params.docId, target.id, params.pinned);
+
+    const updatedRecord: NoteVersionRecord = { ...target, pinned: params.pinned };
+    const nextAsc = existingAsc
+      .filter((v) => !evictedIds.has(v.id))
+      .map((v) => (v.id === target.id ? updatedRecord : v));
+    const summary = summarizeCounts(nextAsc);
+
+    return {
+      version: toPublicVersion(updatedRecord),
+      evictedCount: evictedIds.size,
+      count: summary.count,
+      cappedCount: summary.cappedCount,
+      pinnedCount: summary.pinnedCount,
+      hasReservedPreRestore: summary.hasReservedPreRestore,
+      limit,
       plan,
     };
   });
@@ -799,6 +1100,12 @@ export function createInMemoryVersionStore(options?: { yieldDelayMs?: number }):
       await prev;
       try {
         const pendingCreates: Array<{ uid: string; docId: string; rec: NoteVersionRecord }> = [];
+        const pendingPinUpdates: Array<{
+          uid: string;
+          docId: string;
+          versionId: string;
+          pinned: boolean;
+        }> = [];
         const pendingDeletes: Array<{ uid: string; docId: string; versionId: string }> = [];
         const pendingNoteUpdates: Array<{ uid: string; docId: string; content: string }> = [];
 
@@ -819,6 +1126,9 @@ export function createInMemoryVersionStore(options?: { yieldDelayMs?: number }):
           createVersion(uid: string, docId: string, record: NoteVersionRecord): void {
             pendingCreates.push({ uid, docId, rec: { ...record } });
           },
+          updateVersionPinned(uid: string, docId: string, versionId: string, pinned: boolean): void {
+            pendingPinUpdates.push({ uid, docId, versionId, pinned });
+          },
           deleteVersion(uid: string, docId: string, versionId: string): void {
             pendingDeletes.push({ uid, docId, versionId });
           },
@@ -835,6 +1145,13 @@ export function createInMemoryVersionStore(options?: { yieldDelayMs?: number }):
         }
         for (const cr of pendingCreates) {
           getVersionMap(cr.uid, cr.docId).set(cr.rec.id, cr.rec);
+        }
+        for (const pinUpd of pendingPinUpdates) {
+          const map = getVersionMap(pinUpd.uid, pinUpd.docId);
+          const existing = map.get(pinUpd.versionId);
+          if (existing) {
+            map.set(pinUpd.versionId, { ...existing, pinned: pinUpd.pinned });
+          }
         }
         for (const upd of pendingNoteUpdates) {
           const existing = notes.get(noteKey(upd.uid, upd.docId));
