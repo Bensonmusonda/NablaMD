@@ -8,6 +8,7 @@ Copy `.env.example` and configure secrets in your runtime environment:
 
 - `GEMINI_API_KEY` (required for AI assistant): Server-side Gemini API key.
 - `GEMINI_MODEL_ID` (optional): Overrides the default Gemini model configured in `server/aiLimits.ts`.
+- `ALLOWED_ORIGINS` (optional): Comma-separated list of extra origins allowed on `/api/*` (for example, native app WebView origins). Defaults to same-origin only when unset.
 - `S3_*` (optional): Backblaze B2 / S3-compatible media storage credentials for note image uploads.
 
 All tunable AI quota, rate-limit, payload-size, timeout, context, and per-user media storage limits live in `server/aiLimits.ts`.

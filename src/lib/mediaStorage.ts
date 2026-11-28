@@ -311,12 +311,21 @@ export async function checkCloudMediaStatus(force = false): Promise<boolean> {
   if (isNavigatorOffline()) {
     return cloudStatusCache?.configured ?? false;
   }
+  const token = await getAuthBearerToken();
+  if (!token) {
+    return false;
+  }
   const now = Date.now();
   if (!force && cloudStatusCache && now - cloudStatusCache.checkedAt < 60_000) {
     return cloudStatusCache.configured;
   }
   try {
-    const res = await fetch('/api/media/status', { method: 'GET' });
+    const res = await fetch('/api/media/status', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
     if (!res.ok) {
       cloudStatusCache = { configured: false, checkedAt: now };
       return false;

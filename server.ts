@@ -438,11 +438,41 @@ function validateAndDecodeImageAttachment(
   };
 }
 
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === '*') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.protocol || !parsed.host) return null;
+    if (parsed.origin && parsed.origin !== 'null') {
+      return parsed.origin.toLowerCase();
+    }
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function loadAllowedOrigins(): Set<string> {
+  const raw = process.env.ALLOWED_ORIGINS || '';
+  const allowed = new Set<string>();
+  for (const part of raw.split(',')) {
+    const normalized = normalizeOrigin(part);
+    if (normalized) {
+      allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
+const ALLOWED_ORIGINS = loadAllowedOrigins();
+
 /**
- * Enforces same-origin requests on /api/* when a browser Origin header is present.
- * Never emits Access-Control-Allow-Origin headers (same-origin only).
+ * Enforces same-origin requests on /api/* by default, while allowing explicitly
+ * configured origins from the comma-separated ALLOWED_ORIGINS env var (e.g. native apps).
+ * Never emits wildcard Access-Control-Allow-Origin headers.
  */
-function enforceSameOriginApi(
+function enforceAllowedOriginApi(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction
@@ -453,24 +483,46 @@ function enforceSameOriginApi(
     return;
   }
 
-  const rawHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
-  if (!rawHost) {
+  const normalizedOrigin = normalizeOrigin(originHeader);
+  if (!normalizedOrigin) {
     res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
     return;
   }
 
+  const rawHost = (req.get('x-forwarded-host') || req.get('host') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  let isSameOrigin = false;
   try {
     const parsedOrigin = new URL(originHeader);
-    if (parsedOrigin.host !== rawHost) {
-      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
-      return;
+    if (rawHost && parsedOrigin.host.toLowerCase() === rawHost) {
+      isSameOrigin = true;
     }
   } catch {
-    res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+    isSameOrigin = false;
+  }
+
+  if (isSameOrigin) {
+    next();
     return;
   }
 
-  next();
+  if (ALLOWED_ORIGINS.has(normalizedOrigin)) {
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Origin', originHeader);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+    return;
+  }
+
+  res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
 }
 
 async function startServer() {
@@ -534,7 +586,7 @@ async function startServer() {
     message: { error: 'Too many delete requests. Please wait a minute and try again.' },
   });
 
-  app.use('/api', enforceSameOriginApi, apiDefaultLimiter);
+  app.use('/api', enforceAllowedOriginApi, apiDefaultLimiter);
 
   // Separate, tight JSON parsers: 16kb default for standard API routes, 8mb only for /api/ai/chat.
   const aiChatJsonParser = express.json({ limit: AI_LIMITS_CONFIG.maxJsonBodyBytes });
@@ -548,7 +600,12 @@ async function startServer() {
     defaultApiJsonParser(req, res, next);
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (req, res) => {
+    const user = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!user || user.emailVerified !== true) {
+      res.json({ ok: true });
+      return;
+    }
     res.json({
       ok: true,
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -556,8 +613,14 @@ async function startServer() {
     });
   });
 
-  app.get('/api/media/status', (_req, res) => {
+  app.get('/api/media/status', async (req, res) => {
+    const user = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!user || user.emailVerified !== true) {
+      res.json({ ok: true });
+      return;
+    }
     res.json({
+      ok: true,
       configured: isMediaStorageConfigured(),
     });
   });
@@ -1002,10 +1065,12 @@ async function startServer() {
         }
       }
 
-      const failedOrEmpty = Boolean(lastErr) || timedOut || !streamedAnyText;
+      // Refund only on upstream error, timeout, or empty response while the client is still connected.
+      // Never refund when the client disconnects.
+      const shouldRefund = !clientClosed && (Boolean(lastErr) || timedOut || !streamedAnyText);
       let refunded = false;
 
-      if (failedOrEmpty) {
+      if (shouldRefund) {
         try {
           await refundCredits(reservation);
           refunded = true;
@@ -1013,6 +1078,16 @@ async function startServer() {
           console.error('Failed to refund AI credits:', refundErr);
         }
       }
+
+      const logStatus = clientClosed
+        ? 'client_disconnected'
+        : timedOut
+          ? 'timeout'
+          : lastErr
+            ? 'error'
+            : !streamedAnyText
+              ? 'empty'
+              : 'ok';
 
       // Log usageMetadata token counts per request for cost calibration
       console.log(
@@ -1028,7 +1103,7 @@ async function startServer() {
           candidatesTokenCount: usageMeta?.candidatesTokenCount ?? null,
           thoughtsTokenCount: usageMeta?.thoughtsTokenCount ?? null,
           totalTokenCount: usageMeta?.totalTokenCount ?? null,
-          status: failedOrEmpty ? (timedOut ? 'timeout' : clientClosed ? 'aborted' : 'error') : 'ok',
+          status: logStatus,
         })
       );
 
@@ -1053,7 +1128,15 @@ async function startServer() {
           });
         } else {
           clearTimeout(requestTimeout);
-          // Emit optional auto-generated title BEFORE 'done' so 'usage' is strictly the final event.
+          // Emit 'done' and 'usage' immediately so the UI never waits on title generation.
+          sendEvent({ type: 'done' });
+          sendEvent({
+            type: 'usage',
+            remaining: reservation.remaining,
+            limit: reservation.creditsLimit,
+            creditsUsed: reservation.creditsUsed,
+            resetsAt: reservation.resetsAt,
+          });
           if (isFirstTurn && !clientClosed) {
             const generatedTitle = await generateConversationTitle(ai, {
               userPrompt: cleanedMessages[0].text,
@@ -1066,14 +1149,6 @@ async function startServer() {
               sendEvent({ type: 'title', title: generatedTitle });
             }
           }
-          sendEvent({ type: 'done' });
-          sendEvent({
-            type: 'usage',
-            remaining: reservation.remaining,
-            limit: reservation.creditsLimit,
-            creditsUsed: reservation.creditsUsed,
-            resetsAt: reservation.resetsAt,
-          });
         }
         res.end();
       }

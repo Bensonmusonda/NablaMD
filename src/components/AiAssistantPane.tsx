@@ -375,6 +375,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   const [isSigningIn, setIsSigningIn] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeChatIdRef = useRef<string | null>(activeChatId);
+  activeChatIdRef.current = activeChatId;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -851,6 +853,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               }))
           : undefined;
 
+      let doneReceived = false;
+
       try {
         const idToken = await user.getIdToken();
         const res = await fetch('/api/ai/chat', {
@@ -971,6 +975,51 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         let receivedText = '';
         let generatedTitle = '';
         let receivedError: string | null = null;
+        let persistedChatId: string | null = null;
+        let persistPromise: Promise<void> | null = null;
+
+        const persistTurnOnce = () => {
+          if (persistPromise || !receivedText.trim() || receivedError) return;
+          const isNewChat = !activeChatId;
+          const chatId = activeChatId || makeChatEntityId('chat');
+          const fallbackTitle = deriveChatTitleFromPrompt(
+            trimmed,
+            options?.actionLabel,
+            activeDocument?.title
+          );
+          const chatTitle = isNewChat
+            ? generatedTitle || fallbackTitle
+            : activeChatTitle || fallbackTitle;
+
+          persistedChatId = chatId;
+          if (isNewChat) {
+            activeChatIdRef.current = chatId;
+            setActiveChatId(chatId);
+            setActiveChatTitle(chatTitle);
+          }
+
+          persistPromise = persistAiChatTurn(user.uid, {
+            chatId,
+            isNewChat,
+            chatTitle,
+            docId: activeDocument?.id || '',
+            docTitle: activeDocument?.title || '',
+            totalMessageCount: prior.length + 2,
+            userMessage: {
+              id: userMsgId,
+              text: trimmed,
+              actionLabel: options?.actionLabel,
+              hasImage: Boolean(pendingImage),
+              seq: nextSeq,
+            },
+            modelMessage: {
+              id: modelMsgId,
+              text: receivedText,
+              preferredApply: resolvedPreferredApply as PersistedApplyMode,
+              seq: nextSeq + 1,
+            },
+          });
+        };
 
         const processRawEventBlock = (rawBlock: string) => {
           const lines = rawBlock.split('\n');
@@ -1011,14 +1060,32 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   m.id === modelMsgId ? { ...m, statusNotice: evt.message } : m
                 )
               );
-            } else if (evt.type === 'title' && typeof evt.title === 'string' && evt.title.trim()) {
-              generatedTitle = evt.title.trim();
             } else if (evt.type === 'done') {
+              doneReceived = true;
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === modelMsgId ? { ...m, statusNotice: undefined } : m
                 )
               );
+              if (abortRef.current === controller) {
+                abortRef.current = null;
+              }
+              setIsStreaming(false);
+              persistTurnOnce();
+            } else if (evt.type === 'title' && typeof evt.title === 'string' && evt.title.trim()) {
+              const nextTitle = evt.title.trim();
+              generatedTitle = nextTitle;
+              if (persistedChatId && persistPromise) {
+                const targetChatId = persistedChatId;
+                if (activeChatIdRef.current === targetChatId) {
+                  setActiveChatTitle(nextTitle);
+                }
+                void persistPromise
+                  .then(() => renameUserAiChat(user.uid, targetChatId, nextTitle))
+                  .catch(() => {
+                    // Keep fallback title if post-done rename fails
+                  });
+              }
             } else if (evt.type === 'error') {
               receivedError = evt.message || 'Assistant failed to respond.';
               setMessages((prev) =>
@@ -1097,47 +1164,13 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           return;
         }
 
-        // Persist completed turn to Firestore per user
-        if (receivedText.trim() && !receivedError) {
-          const isNewChat = !activeChatId;
-          const chatId = activeChatId || makeChatEntityId('chat');
-          const fallbackTitle = deriveChatTitleFromPrompt(
-            trimmed,
-            options?.actionLabel,
-            activeDocument?.title
-          );
-          const chatTitle = isNewChat
-            ? generatedTitle || fallbackTitle
-            : activeChatTitle || fallbackTitle;
-
-          if (isNewChat) {
-            setActiveChatId(chatId);
-            setActiveChatTitle(chatTitle);
-          }
-
-          void persistAiChatTurn(user.uid, {
-            chatId,
-            isNewChat,
-            chatTitle,
-            docId: activeDocument?.id || '',
-            docTitle: activeDocument?.title || '',
-            totalMessageCount: prior.length + 2,
-            userMessage: {
-              id: userMsgId,
-              text: trimmed,
-              actionLabel: options?.actionLabel,
-              hasImage: Boolean(pendingImage),
-              seq: nextSeq,
-            },
-            modelMessage: {
-              id: modelMsgId,
-              text: receivedText,
-              preferredApply: resolvedPreferredApply as PersistedApplyMode,
-              seq: nextSeq + 1,
-            },
-          });
-        }
+        // Persist completed turn if stream ended before a 'done' frame
+        persistTurnOnce();
       } catch (err) {
+        if (doneReceived) {
+          // Answer already finished and persisted; ignore trailing title-stream abort/close
+          return;
+        }
         if ((err as Error)?.name === 'AbortError') {
           setMessages((prev) =>
             prev.map((m) =>
@@ -1158,8 +1191,12 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           );
         }
       } finally {
-        setIsStreaming(false);
-        abortRef.current = null;
+        if (!doneReceived) {
+          setIsStreaming(false);
+        }
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
       }
     },
     [

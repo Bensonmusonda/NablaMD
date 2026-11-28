@@ -82,6 +82,46 @@ function validPluginPayload(ownerId: string, id: string) {
   };
 }
 
+function validAiChatPayload(ownerId: string, id: string) {
+  return {
+    id,
+    ownerId,
+    title: 'Maxwell Equations Notes',
+    docId: '',
+    docTitle: '',
+    messageCount: 2,
+    lastPreview: 'Summary of Maxwell equations.',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function validAiChatMessagePayload(
+  ownerId: string,
+  chatId: string,
+  id: string,
+  role: 'user' | 'model' = 'user'
+) {
+  return {
+    id,
+    ownerId,
+    chatId,
+    role,
+    text: 'Explain Gauss law briefly.',
+    actionLabel: '',
+    preferredApply: role === 'model' ? 'insert' : '',
+    appliedNotice: '',
+    hasImage: false,
+    rollbackDocId: '',
+    rollbackBefore: '',
+    rollbackLabel: '',
+    rolledBack: false,
+    seq: role === 'user' ? 0 : 1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
 async function seedWorkspaceAndDocument(ownerId = 'userA', wsId = 'ws1', docId = 'doc1') {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
@@ -101,6 +141,42 @@ async function seedWorkspaceAndDocument(ownerId = 'userA', wsId = 'ws1', docId =
       folderId: '',
       title: 'Seed Document',
       content: 'Initial markdown body',
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
+async function seedAiChatAndMessage(ownerId = 'userA', chatId = 'chat1', msgId = 'msg1') {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, `users/${ownerId}/aiChats/${chatId}`), {
+      id: chatId,
+      ownerId,
+      title: 'Seed Chat',
+      docId: '',
+      docTitle: '',
+      messageCount: 1,
+      lastPreview: 'Hello assistant',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, `users/${ownerId}/aiChats/${chatId}/messages/${msgId}`), {
+      id: msgId,
+      ownerId,
+      chatId,
+      role: 'model',
+      text: 'Initial assistant reply',
+      actionLabel: '',
+      preferredApply: 'insert',
+      appliedNotice: '',
+      hasImage: false,
+      rollbackDocId: '',
+      rollbackBefore: '',
+      rollbackLabel: '',
+      rolledBack: false,
+      seq: 1,
       createdAt: now,
       updatedAt: now,
     });
@@ -204,7 +280,10 @@ describe('Firestore Security Rules — Dirty Dozen (security_spec.md)', () => {
 
     const longId = 'a'.repeat(200);
     await assertFails(
-      setDoc(doc(userADb, `users/userA/documents/${longId}`), validDocumentPayload('userA', longId, 'ws1'))
+      setDoc(
+        doc(userADb, `users/userA/documents/${longId}`),
+        validDocumentPayload('userA', longId, 'ws1')
+      )
     );
 
     const invalidCharsId = 'doc.invalid$id';
@@ -295,6 +374,157 @@ describe('Firestore Security Rules — Dirty Dozen (security_spec.md)', () => {
         doc(userADb, 'users/userA/documents/docValid'),
         validDocumentPayload('userA', 'docValid', 'wsValid')
       )
+    );
+  });
+});
+
+describe('Firestore Security Rules — AI Chats & Messages', () => {
+  it('1. Cross-User Read: User B cannot get or list User A aiChats or messages', async () => {
+    await seedAiChatAndMessage('userA', 'chat1', 'msg1');
+    const userBDb = verifiedContext('userB').firestore();
+
+    await assertFails(getDoc(doc(userBDb, 'users/userA/aiChats/chat1')));
+    await assertFails(
+      getDocs(query(collection(userBDb, 'users/userA/aiChats'), where('ownerId', '==', 'userA')))
+    );
+    await assertFails(getDoc(doc(userBDb, 'users/userA/aiChats/chat1/messages/msg1')));
+    await assertFails(
+      getDocs(
+        query(
+          collection(userBDb, 'users/userA/aiChats/chat1/messages'),
+          where('ownerId', '==', 'userA')
+        )
+      )
+    );
+  });
+
+  it('2. Unverified Email: email_verified=false cannot read or create aiChats or messages', async () => {
+    await seedAiChatAndMessage('userA', 'chat1', 'msg1');
+    const unverifiedDb = unverifiedContext('userA').firestore();
+
+    await assertFails(getDoc(doc(unverifiedDb, 'users/userA/aiChats/chat1')));
+    await assertFails(
+      setDoc(doc(unverifiedDb, 'users/userA/aiChats/chat2'), validAiChatPayload('userA', 'chat2'))
+    );
+    await assertFails(getDoc(doc(unverifiedDb, 'users/userA/aiChats/chat1/messages/msg1')));
+    await assertFails(
+      setDoc(
+        doc(unverifiedDb, 'users/userA/aiChats/chat1/messages/msg2'),
+        validAiChatMessagePayload('userA', 'chat1', 'msg2', 'user')
+      )
+    );
+  });
+
+  it('3. Wrong Enum: Invalid role or preferredApply on aiChats messages is denied', async () => {
+    await seedAiChatAndMessage('userA', 'chat1', 'msg1');
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertFails(
+      setDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msgBadRole'), {
+        ...validAiChatMessagePayload('userA', 'chat1', 'msgBadRole', 'user'),
+        role: 'system',
+      })
+    );
+
+    await assertFails(
+      setDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msgBadApply'), {
+        ...validAiChatMessagePayload('userA', 'chat1', 'msgBadApply', 'model'),
+        preferredApply: 'execute-shell',
+      })
+    );
+  });
+
+  it('4. Oversize Text: Message text > 40,000 chars or chat title > 120 chars is denied', async () => {
+    await seedAiChatAndMessage('userA', 'chat1', 'msg1');
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertFails(
+      setDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msgHuge'), {
+        ...validAiChatMessagePayload('userA', 'chat1', 'msgHuge', 'user'),
+        text: 'x'.repeat(40_001),
+      })
+    );
+
+    await assertFails(
+      setDoc(doc(userADb, 'users/userA/aiChats/chatLongTitle'), {
+        ...validAiChatPayload('userA', 'chatLongTitle'),
+        title: 't'.repeat(121),
+      })
+    );
+  });
+
+  it('5. Immutable Field Changes: Mutating ownerId, createdAt, chatId, role, or seq is denied', async () => {
+    await seedAiChatAndMessage('userA', 'chat1', 'msg1');
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chat1'), {
+        ownerId: 'userB',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chat1'), {
+        createdAt: Timestamp.fromMillis(Date.now() - 60_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msg1'), {
+        role: 'user',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msg1'), {
+        seq: 99,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msg1'), {
+        chatId: 'chat2',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chat1/messages/msg1'), {
+        ownerId: 'userB',
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('6. Orphaned Messages: Creating a message under a non-existent aiChat is denied', async () => {
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertFails(
+      setDoc(
+        doc(userADb, 'users/userA/aiChats/missing-chat/messages/msg1'),
+        validAiChatMessagePayload('userA', 'missing-chat', 'msg1', 'user')
+      )
+    );
+
+    // Sanity check: verified owner CAN create a valid chat, add a message, and rename it.
+    await assertSucceeds(
+      setDoc(doc(userADb, 'users/userA/aiChats/chatOk'), validAiChatPayload('userA', 'chatOk'))
+    );
+    await assertSucceeds(
+      setDoc(
+        doc(userADb, 'users/userA/aiChats/chatOk/messages/msgOk'),
+        validAiChatMessagePayload('userA', 'chatOk', 'msgOk', 'user')
+      )
+    );
+    await assertSucceeds(
+      updateDoc(doc(userADb, 'users/userA/aiChats/chatOk'), {
+        title: 'Renamed Chat Title',
+        updatedAt: serverTimestamp(),
+      })
     );
   });
 });
