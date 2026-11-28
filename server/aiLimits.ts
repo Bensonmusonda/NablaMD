@@ -1,7 +1,11 @@
 export type AiActionKind = 'chat' | 'deepReasoning' | 'vision';
 
+/**
+ * Server-wide operational limits and tuning knobs.
+ * Per-plan limits (aiCredits, imageFiles, imageBytes, versionsPerNote,
+ * shareLinks, texExport, pdfExport) live solely in `shared/plans.ts`.
+ */
 export interface AiLimitsConfig {
-  monthlyCredits: number;
   perMinuteLimit: number;
   actionCosts: Record<AiActionKind, number>;
   maxOutputTokens: number;
@@ -52,15 +56,12 @@ export interface AiLimitsConfig {
   };
   media: {
     maxImageUploadBytes: number;
-    maxFilesPerUser: number;
-    maxTotalBytesPerUser: number;
   };
 }
 
 const DEFAULT_MODEL_ID = 'gemini-4-hydrogen';
 
 export const AI_LIMITS_CONFIG: AiLimitsConfig = {
-  monthlyCredits: 50,
   perMinuteLimit: 5,
   actionCosts: {
     chat: 1,
@@ -115,7 +116,5 @@ export const AI_LIMITS_CONFIG: AiLimitsConfig = {
   },
   media: {
     maxImageUploadBytes: 6 * 1024 * 1024, // 6 MiB per note image upload
-    maxFilesPerUser: 200,
-    maxTotalBytesPerUser: 50 * 1024 * 1024, // 50 MiB total storage per user
   },
 };

@@ -528,3 +528,30 @@ describe('Firestore Security Rules — AI Chats & Messages', () => {
     );
   });
 });
+
+describe('Firestore Security Rules — Server-Only Collections (Entitlements)', () => {
+  it('Client SDK cannot read, create, or update entitlements/{uid} (default deny)', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      await setDoc(doc(adminDb, 'entitlements/userA'), {
+        plan: 'pro',
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    const userADb = verifiedContext('userA').firestore();
+    await assertFails(getDoc(doc(userADb, 'entitlements/userA')));
+    await assertFails(
+      setDoc(doc(userADb, 'entitlements/userA'), {
+        plan: 'pro',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(userADb, 'entitlements/userA'), {
+        plan: 'pro',
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+});

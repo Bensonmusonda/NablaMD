@@ -6,6 +6,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { Readable } from 'stream';
+import { DEFAULT_PLAN, getLimit, type PlanId } from '../shared/plans.ts';
 import { AI_LIMITS_CONFIG } from './aiLimits.ts';
 
 export const SAFE_UID_RE = /^[A-Za-z0-9_-]{4,128}$/;
@@ -13,6 +14,15 @@ export const SAFE_ASSET_ID_RE = /^[a-zA-Z0-9_-]{6,80}\.(webp|png|jpg|jpeg|gif)$/
 export const MAX_IMAGE_UPLOAD_BYTES = AI_LIMITS_CONFIG.media.maxImageUploadBytes;
 
 export type AllowedImageMime = 'image/webp' | 'image/png' | 'image/jpeg' | 'image/gif';
+
+function formatByteLimit(bytes: number): string {
+  const gib = 1024 * 1024 * 1024;
+  if (bytes >= gib) {
+    const val = bytes / gib;
+    return `${Number.isInteger(val) ? val : val.toFixed(1)} GiB`;
+  }
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
 
 export class MediaQuotaExceededError extends Error {
   status = 413;
@@ -32,7 +42,7 @@ export class MediaQuotaExceededError extends Error {
     super(
       params.reason === 'file_count'
         ? `Storage limit reached (${params.maxFiles} files maximum). Delete unused images to upload more.`
-        : `Storage limit reached (${Math.round(params.maxBytes / (1024 * 1024))} MB maximum). Delete unused images to upload more.`
+        : `Storage limit reached (${formatByteLimit(params.maxBytes)} maximum). Delete unused images to upload more.`
     );
     this.name = 'MediaQuotaExceededError';
     this.reason = params.reason;
@@ -201,16 +211,19 @@ export function buildUserAssetObjectKey(uid: string, assetId: string): string {
 
 /**
  * Computes current per-user storage totals directly from the S3/B2 prefix
- * `users/${uid}/assets/` and checks both file count and byte quotas before upload.
+ * `users/${uid}/assets/` and checks both file count and byte quotas for the
+ * user's server-resolved plan before accepting an upload.
  */
 async function enforceUserStorageQuota(
   s3: { client: S3Client; bucket: string },
   uid: string,
   targetKey: string,
-  incomingBytes: number
+  incomingBytes: number,
+  plan: PlanId
 ): Promise<void> {
   const prefix = buildUserAssetsPrefix(uid);
-  const { maxFilesPerUser, maxTotalBytesPerUser } = AI_LIMITS_CONFIG.media;
+  const maxFilesPerUser = getLimit(plan, 'imageFiles');
+  const maxTotalBytesPerUser = getLimit(plan, 'imageBytes');
 
   let fileCount = 0;
   let totalBytes = 0;
@@ -270,7 +283,8 @@ export async function uploadUserAsset(
   uid: string,
   assetId: string,
   body: Buffer,
-  contentType: AllowedImageMime
+  contentType: AllowedImageMime,
+  plan: PlanId = DEFAULT_PLAN
 ): Promise<{ assetId: string; sizeBytes: number; contentType: AllowedImageMime }> {
   const s3 = getS3Client();
   if (!s3) {
@@ -282,7 +296,7 @@ export async function uploadUserAsset(
   }
 
   const key = buildUserAssetObjectKey(uid, assetId);
-  await enforceUserStorageQuota(s3, uid, key, body.length);
+  await enforceUserStorageQuota(s3, uid, key, body.length, plan);
 
   await s3.client.send(
     new PutObjectCommand({

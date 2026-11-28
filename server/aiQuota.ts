@@ -1,5 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore';
+import { getLimit, type PlanId } from '../shared/plans.ts';
 import { AI_LIMITS_CONFIG, type AiActionKind } from './aiLimits.ts';
+import { parsePlanFromData } from './entitlements.ts';
 import { getAdminFirestore } from './firebaseAdmin.ts';
 
 interface TokenBucketEntry {
@@ -116,14 +118,14 @@ export interface UserUsageSummary {
   maxImageBytes: number;
 }
 
-export async function getUserUsageSummary(uid: string): Promise<UserUsageSummary> {
+export async function getUserUsageSummary(uid: string, plan: PlanId): Promise<UserUsageSummary> {
   const db = getAdminFirestore();
   const { monthKey, resetsAt } = getUtcPeriodKeys();
 
   const usageSnap = await db.collection('usage').doc(`${uid}_${monthKey}`).get();
   const rawUsed = usageSnap.exists ? Number(usageSnap.data()?.creditsUsed ?? 0) : 0;
   const creditsUsed = Number.isFinite(rawUsed) && rawUsed > 0 ? Math.floor(rawUsed) : 0;
-  const creditsLimit = AI_LIMITS_CONFIG.monthlyCredits;
+  const creditsLimit = getLimit(plan, 'aiCredits');
   const remaining = Math.max(0, creditsLimit - creditsUsed);
 
   return {
@@ -139,6 +141,7 @@ export async function getUserUsageSummary(uid: string): Promise<UserUsageSummary
 
 export interface CreditReservation {
   uid: string;
+  plan: PlanId;
   cost: number;
   monthKey: string;
   dayKey: string;
@@ -153,6 +156,7 @@ export type ReserveCreditsResult =
   | {
       ok: false;
       reason: 'monthly_quota_exceeded';
+      plan: PlanId;
       creditsUsed: number;
       creditsLimit: number;
       resetsAt: string;
@@ -160,6 +164,7 @@ export type ReserveCreditsResult =
   | {
       ok: false;
       reason: 'global_daily_cap_exceeded';
+      plan: PlanId;
       creditsUsed: number;
       creditsLimit: number;
       resetsAt: string;
@@ -167,19 +172,27 @@ export type ReserveCreditsResult =
     };
 
 /**
- * Atomically checks the user's monthly credit allowance and the global daily kill switch
- * inside ONE Firestore transaction and reserves the credits before calling Gemini.
+ * Atomically reads the user's server-side plan entitlement (`entitlements/{uid}`),
+ * checks the monthly credit allowance and the global daily kill switch inside ONE
+ * Firestore transaction, and reserves the credits before calling Gemini.
  */
 export async function reserveCredits(uid: string, cost: number): Promise<ReserveCreditsResult> {
   const db = getAdminFirestore();
   const { monthKey, dayKey, resetsAt, dailyResetsAt } = getUtcPeriodKeys();
-  const creditsLimit = AI_LIMITS_CONFIG.monthlyCredits;
 
+  const entitlementRef = db.collection('entitlements').doc(uid);
   const usageRef = db.collection('usage').doc(`${uid}_${monthKey}`);
   const globalRef = db.collection('usageGlobal').doc(dayKey);
 
   return db.runTransaction<ReserveCreditsResult>(async (tx) => {
-    const [usageSnap, globalSnap] = await Promise.all([tx.get(usageRef), tx.get(globalRef)]);
+    const [entitlementSnap, usageSnap, globalSnap] = await Promise.all([
+      tx.get(entitlementRef),
+      tx.get(usageRef),
+      tx.get(globalRef),
+    ]);
+
+    const plan = parsePlanFromData(entitlementSnap.exists ? entitlementSnap.data() : undefined);
+    const creditsLimit = getLimit(plan, 'aiCredits');
 
     const currentUserCredits = usageSnap.exists
       ? Math.max(0, Math.floor(Number(usageSnap.data()?.creditsUsed ?? 0) || 0))
@@ -195,6 +208,7 @@ export async function reserveCredits(uid: string, cost: number): Promise<Reserve
       return {
         ok: false,
         reason: 'monthly_quota_exceeded',
+        plan,
         creditsUsed: currentUserCredits,
         creditsLimit,
         resetsAt,
@@ -205,6 +219,7 @@ export async function reserveCredits(uid: string, cost: number): Promise<Reserve
       return {
         ok: false,
         reason: 'global_daily_cap_exceeded',
+        plan,
         creditsUsed: currentUserCredits,
         creditsLimit,
         resetsAt,
@@ -238,6 +253,7 @@ export async function reserveCredits(uid: string, cost: number): Promise<Reserve
       ok: true,
       reservation: {
         uid,
+        plan,
         cost,
         monthKey,
         dayKey,

@@ -6,6 +6,7 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { getPlanLimits } from './shared/plans.ts';
 import { AI_LIMITS_CONFIG } from './server/aiLimits.ts';
 import {
   computeRequestCost,
@@ -16,6 +17,7 @@ import {
   refundCredits,
   reserveCredits,
 } from './server/aiQuota.ts';
+import { getUserPlan } from './server/entitlements.ts';
 import { verifyFirebaseIdToken } from './server/firebaseAuth.ts';
 import {
   deleteUserAsset,
@@ -625,6 +627,31 @@ async function startServer() {
     });
   });
 
+  app.get('/api/me', async (req, res) => {
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required.' });
+        return;
+      }
+
+      const plan = await getUserPlan(user.uid);
+      const limits = getPlanLimits(plan);
+      const aiUsage = await getUserUsageSummary(user.uid, plan);
+      res.json({ plan, limits, aiUsage });
+    } catch (err) {
+      if (isFirestorePermissionError(err)) {
+        console.error('Account plan Firestore permission error:', err);
+        res.status(503).json({
+          error: 'Account plan information is temporarily unavailable.',
+        });
+        return;
+      }
+      console.error('Failed to load account plan:', err);
+      res.status(500).json({ error: 'Unable to load account plan right now.' });
+    }
+  });
+
   app.post(
     '/api/media/upload',
     mediaUploadLimiter,
@@ -671,7 +698,8 @@ async function startServer() {
           return;
         }
 
-        const result = await uploadUserAsset(user.uid, rawAssetId, req.body, detectedMime);
+        const plan = await getUserPlan(user.uid);
+        const result = await uploadUserAsset(user.uid, rawAssetId, req.body, detectedMime, plan);
         res.status(201).json({
           ok: true,
           assetId: result.assetId,
@@ -681,6 +709,11 @@ async function startServer() {
       } catch (err) {
         if (err instanceof MediaQuotaExceededError) {
           res.status(413).json({ error: err.message });
+          return;
+        }
+        if (isFirestorePermissionError(err)) {
+          console.error('Media upload entitlement Firestore permission error:', err);
+          res.status(503).json({ error: 'Unable to verify account storage limits right now.' });
           return;
         }
 
@@ -796,7 +829,8 @@ async function startServer() {
         return;
       }
 
-      const summary = await getUserUsageSummary(user.uid);
+      const plan = await getUserPlan(user.uid);
+      const summary = await getUserUsageSummary(user.uid, plan);
       res.json(summary);
     } catch (err) {
       if (isFirestorePermissionError(err)) {
@@ -1094,6 +1128,7 @@ async function startServer() {
         JSON.stringify({
           event: 'ai_chat_usage',
           uid: user.uid,
+          plan: reservation.plan,
           action,
           cost,
           refunded,

@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
+import { usePlan } from '../hooks/usePlan';
 import { CreatePluginInput, useFolio } from '../context/FolioContext';
 import {
   downloadMarkdownFile,
@@ -114,12 +115,18 @@ const SETTINGS_SECTIONS: SettingsSectionConfig[] = [
   {
     id: 'sync',
     label: 'Sync & Storage',
-    subtitle: 'Cloud account, app install, local folders, and exports',
+    subtitle: 'Cloud account, plan limits, local folders, and exports',
     group: 'Account',
     keywords: [
       'cloud',
       'google',
       'account',
+      'plan',
+      'limits',
+      'pro',
+      'free',
+      'credits',
+      'quota',
       'sync',
       'folder',
       'import',
@@ -249,6 +256,15 @@ const SettingRow: React.FC<{
   </div>
 );
 
+function formatPlanBytes(bytes: number): string {
+  const gib = 1024 * 1024 * 1024;
+  if (bytes >= gib) {
+    const val = bytes / gib;
+    return `${Number.isInteger(val) ? val : val.toFixed(1)} GiB`;
+  }
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
@@ -283,6 +299,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     importDirectoryBundle,
     showToast,
   } = useFolio();
+  const { plan, limits, aiUsage, loading: planLoading, error: planError } = usePlan();
 
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
   const [mobileView, setMobileView] = useState<'index' | 'detail'>(
@@ -1616,6 +1633,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     )}
                   </div>
+                </SettingSectionBlock>
+
+                <SettingSectionBlock
+                  title="Plan & Limits"
+                  description={
+                    user && user.emailVerified
+                      ? 'Server-assigned account plan and resource allowances.'
+                      : 'Default Free plan allowances. Sign in with a verified account to view your account plan and AI usage.'
+                  }
+                >
+                  <SettingRow
+                    title="Current Plan"
+                    description={
+                      planError
+                        ? planError
+                        : planLoading
+                          ? 'Checking account plan…'
+                          : 'Read-only. Plans are managed on the server.'
+                    }
+                  >
+                    <span className="text-sm font-semibold text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]">
+                      {plan === 'pro' ? 'Pro' : 'Free'}
+                    </span>
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Monthly AI Credits"
+                    description={
+                      aiUsage
+                        ? `${aiUsage.creditsUsed.toLocaleString()} used · ${aiUsage.remaining.toLocaleString()} remaining this month`
+                        : 'Monthly server-enforced AI credit allowance'
+                    }
+                  >
+                    <span className="text-xs font-medium tabular-nums text-[#525252] sepia:text-[#4E3F30] dark:text-[#D4D4D8]">
+                      {limits.aiCredits.toLocaleString()} / month
+                    </span>
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Image Storage"
+                    description="Per-account cloud media storage quota"
+                  >
+                    <span className="text-xs font-medium tabular-nums text-[#525252] sepia:text-[#4E3F30] dark:text-[#D4D4D8]">
+                      {limits.imageFiles.toLocaleString()} files ·{' '}
+                      {formatPlanBytes(limits.imageBytes)}
+                    </span>
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Version History"
+                    description="Saved snapshots retained per note"
+                  >
+                    <span className="text-xs font-medium tabular-nums text-[#525252] sepia:text-[#4E3F30] dark:text-[#D4D4D8]">
+                      Up to {limits.versionsPerNote.toLocaleString()} / note
+                    </span>
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Public Share Links"
+                    description="Read-only snapshot share links"
+                  >
+                    <span className="text-xs font-medium tabular-nums text-[#525252] sepia:text-[#4E3F30] dark:text-[#D4D4D8]">
+                      {limits.shareLinks > 0
+                        ? `Up to ${limits.shareLinks.toLocaleString()} active`
+                        : 'Not included'}
+                    </span>
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Exports"
+                    description="Plain Markdown (.md) is always included on every plan"
+                  >
+                    <span className="text-xs font-medium text-[#525252] sepia:text-[#4E3F30] dark:text-[#D4D4D8]">
+                      .md{limits.texExport ? ', .tex' : ''}
+                      {limits.pdfExport ? ', PDF' : ''}
+                    </span>
+                  </SettingRow>
                 </SettingSectionBlock>
 
                 <SettingSectionBlock

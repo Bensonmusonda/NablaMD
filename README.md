@@ -11,7 +11,7 @@ Copy `.env.example` and configure secrets in your runtime environment:
 - `ALLOWED_ORIGINS` (optional): Comma-separated list of extra origins allowed on `/api/*` (for example, native app WebView origins). Defaults to same-origin only when unset.
 - `S3_*` (optional): Backblaze B2 / S3-compatible media storage credentials for note image uploads.
 
-All tunable AI quota, rate-limit, payload-size, timeout, context, and per-user media storage limits live in `server/aiLimits.ts`.
+Per-plan quotas and feature flags live in `shared/plans.ts` (shared between client and server). Server-wide operational limits (per-minute rate limits, action credit costs, payload sizes, timeouts, context caps, and IP rate limits) live in `server/aiLimits.ts`.
 
 ## Running Firestore Rules Tests
 
@@ -21,7 +21,7 @@ Requires Java (JRE 11+) and the Firebase CLI (`firebase`) to launch the local Fi
 npm run test:rules
 ```
 
-This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md` in `firestore.rules.test.ts` against `firestore.rules`.
+This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md`, the `aiChats` / `messages` rules suite, and server-only collection default-deny checks in `firestore.rules.test.ts` against `firestore.rules`.
 
 ## Deployment Notes
 
@@ -39,11 +39,20 @@ Configure the Cloud Run service scaling settings in the Google Cloud Console:
 
 ### Firestore IAM Permissions (Least Privilege)
 
-Server-side AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}` in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps both collections completely denied to client SDKs.
+Server-side entitlement lookups read `entitlements/{uid}`, and AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}` in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps all three collections completely denied to client SDKs.
 
 Grant **only `roles/datastore.user` (Cloud Datastore User)** — no broader role — on Google Cloud project `gen-lang-client-0962604343` to:
 
 1. **AI Studio preview service account:** `ais-sandbox@ais-europe-west2-b7546ad528ad4.iam.gserviceaccount.com`
-   - Required so the AI Studio preview backend can run server-side Firestore quota transactions (`GET /api/ai/usage` and `POST /api/ai/chat`).
+   - Required so the AI Studio preview backend can read `entitlements/{uid}` and run server-side Firestore quota transactions (`GET /api/me`, `GET /api/ai/usage`, `POST /api/ai/chat`, and `POST /api/media/upload`).
 2. **Cloud Run runtime service account** (the service account configured on your deployed Cloud Run revision in `gen-lang-client-0962604343`)
-   - Required so the deployed production service can read and update `usage` and `usageGlobal` in Firestore via Application Default Credentials.
+   - Required so the deployed production service can read `entitlements/{uid}` and update `usage` / `usageGlobal` in Firestore via Application Default Credentials.
+
+## Design Decisions
+
+### Stage 0 — Entitlements Foundation
+
+- **Single shared plan config (`shared/plans.ts`)**: Both client and server import `PLANS`, `getLimit(plan, key)`, and `canUse(plan, feature)` from one file so plan numbers and feature flags never drift. Server-only operational knobs stay in `server/aiLimits.ts`.
+- **Server-only `entitlements/{uid}`**: Plans (`'free' | 'pro'`) are stored in `entitlements/{uid}` with no client Firestore rules (default deny stays) and flipped manually in the Firestore console. A missing document or unrecognized value always resolves to `'free'`.
+- **Enforcement boundary**: Everything that incurs server cost or exposes public resources (AI monthly credits, image storage file/byte quotas, and future share links) is hard-enforced on the server using the verified token's `uid` and server-side plan lookup (`reserveCredits` reads `entitlements/{uid}` inside the same Firestore transaction as usage accounting). Features that run purely in the browser (such as `.tex` and PDF exports) use soft client-side gating only; plain Markdown (`.md`) export is always free. Over-limit resources become read-only and never delete user notes.
+- **Session-scoped client hook (`src/hooks/usePlan.ts`)**: Loads `GET /api/me` once per verified user session into an in-memory per-uid cache (never stored in `localStorage`) so components like the read-only Plan & Limits section in Settings share the same state without repeated requests.
