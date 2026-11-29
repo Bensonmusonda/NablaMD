@@ -2493,12 +2493,20 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   ref={inputRef}
                   rows={2}
                   value={promptInput}
+                  enterKeyHint={!isDesktop ? 'enter' : 'send'}
                   onChange={(e) => {
                     setPromptInput(e.target.value);
                     e.target.style.height = 'auto';
                     e.target.style.height = `${Math.min(144, Math.max(44, e.target.scrollHeight))}px`;
                   }}
                   onKeyDown={(e) => {
+                    const isTouchOrMobile =
+                      !isDesktop ||
+                      (typeof window !== 'undefined' &&
+                        window.matchMedia('(pointer: coarse)').matches);
+                    if (isTouchOrMobile || e.nativeEvent.isComposing) {
+                      return;
+                    }
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       const canSendPhotoOnly =
@@ -2510,7 +2518,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   }}
                   placeholder={
                     composerAction === 'photoToNote' && attachedImages.length > 0
-                      ? 'Optional note (or press Enter to transcribe photos)…'
+                      ? !isDesktop
+                        ? 'Optional note (or tap Send to transcribe photos)…'
+                        : 'Optional note (or press Enter to transcribe photos)…'
                       : scope === 'selection' && pinnedSelection?.text.trim()
                         ? 'Ask or edit the selected text…'
                         : scope === 'workspace'
