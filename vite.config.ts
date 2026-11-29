@@ -4,8 +4,44 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {PWA_MANIFEST} from './shared/pwaManifest';
+
+const DEV_FALLBACK_SW = `// NablaMD dev-mode PWA service worker (active when HMR is disabled)
+const CACHE_NAME = 'nablamd-dev-shell-v1';
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/__')) return;
+
+  // Network-first handler so dev edits are always fresh while satisfying PWA installability.
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          return res;
+        })
+        .catch(() => caches.match(req).then((cached) => cached || caches.match('/')))
+    );
+  }
+});
+`;
 
 export default defineConfig(() => {
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+
   return {
     plugins: [
       react(),
@@ -14,40 +50,7 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         useCredentials: true,
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
-        manifest: {
-          id: '/',
-          name: 'NablaMD',
-          short_name: 'NablaMD',
-          description:
-            'Fast, mobile-first Markdown and KaTeX workspace with real-time inline rendering, cloud-synced project directories, AI assistance, and extensible syntax plugins.',
-          theme_color: '#0E0F12',
-          background_color: '#FFFFFF',
-          display: 'standalone',
-          orientation: 'any',
-          scope: '/',
-          start_url: '/',
-          categories: ['productivity', 'utilities'],
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
+        manifest: PWA_MANIFEST,
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
@@ -83,10 +86,63 @@ export default defineConfig(() => {
         },
         devOptions: {
           // vite-plugin-pwa dev registration relies on import.meta.hot.send(), which throws when HMR is disabled.
-          enabled: process.env.DISABLE_HMR !== 'true',
+          enabled: !hmrDisabled,
           type: 'module',
         },
       }),
+      // When HMR is disabled in dev (AI Studio preview), vite-plugin-pwa devOptions are off.
+      // Serve manifest.webmanifest + /sw.js and inject the manifest link so mobile PWA install still works.
+      ...(hmrDisabled
+        ? [
+            {
+              name: 'pwa-no-hmr-fallback',
+              apply: 'serve' as const,
+              transformIndexHtml(html: string) {
+                if (html.includes('rel="manifest"')) return html;
+                return html.replace(
+                  '</head>',
+                  '  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />\n  </head>'
+                );
+              },
+              configureServer(server: {
+                middlewares: {
+                  use: (
+                    fn: (
+                      req: {url?: string; method?: string},
+                      res: {
+                        statusCode: number;
+                        setHeader: (k: string, v: string) => void;
+                        end: (body?: string) => void;
+                      },
+                      next: () => void
+                    ) => void
+                  ) => void;
+                };
+              }) {
+                const manifestJson = JSON.stringify(PWA_MANIFEST);
+                server.middlewares.use((req, res, next) => {
+                  const pathname = (req.url || '').split('?')[0];
+                  if (pathname === '/manifest.webmanifest') {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+                    res.setHeader('Cache-Control', 'no-cache');
+                    res.end(manifestJson);
+                    return;
+                  }
+                  if (pathname === '/sw.js') {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                    res.setHeader('Cache-Control', 'no-cache');
+                    res.setHeader('Service-Worker-Allowed', '/');
+                    res.end(DEV_FALLBACK_SW);
+                    return;
+                  }
+                  next();
+                });
+              },
+            },
+          ]
+        : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

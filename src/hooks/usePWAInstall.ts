@@ -27,9 +27,56 @@ function checkIsAndroid(): boolean {
   return /Android/i.test(window.navigator.userAgent);
 }
 
+/**
+ * Module-level singleton store so `beforeinstallprompt` is captured even if it fires
+ * before a lazily mounted component (such as SettingsModal or WorkspaceDrawer) mounts,
+ * and shared across every `usePWAInstall()` consumer.
+ */
+let sharedDeferredPrompt: BeforeInstallPromptEvent | null = null;
+let sharedIsInstalled = checkIsStandalone();
+let listenersAttached = false;
+const subscribers = new Set<() => void>();
+
+function notifySubscribers() {
+  for (const fn of subscribers) {
+    fn();
+  }
+}
+
+function ensureGlobalPwaListeners() {
+  if (listenersAttached || typeof window === 'undefined') return;
+  listenersAttached = true;
+
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    e.preventDefault();
+    sharedDeferredPrompt = e as BeforeInstallPromptEvent;
+    notifySubscribers();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    sharedIsInstalled = true;
+    sharedDeferredPrompt = null;
+    notifySubscribers();
+  });
+
+  const mediaQuery = window.matchMedia('(display-mode: standalone)');
+  mediaQuery.addEventListener('change', (e: MediaQueryListEvent) => {
+    if (e.matches) {
+      sharedIsInstalled = true;
+      sharedDeferredPrompt = null;
+      notifySubscribers();
+    }
+  });
+}
+
+// Attach immediately at module import time so early beforeinstallprompt events are never missed.
+ensureGlobalPwaListeners();
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState<boolean>(checkIsStandalone);
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
+    () => sharedDeferredPrompt
+  );
+  const [isInstalled, setIsInstalled] = useState<boolean>(() => sharedIsInstalled);
   const [isIOS] = useState<boolean>(checkIsIOS);
   const [isAndroid] = useState<boolean>(checkIsAndroid);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -37,50 +84,42 @@ export function usePWAInstall() {
   );
 
   useEffect(() => {
-    const mediaQuery = window.matchMedia('(display-mode: standalone)');
-    const onDisplayModeChange = (e: MediaQueryListEvent) => {
-      if (e.matches) setIsInstalled(true);
-    };
+    ensureGlobalPwaListeners();
 
-    const onBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+    const sync = () => {
+      setDeferredPrompt(sharedDeferredPrompt);
+      setIsInstalled(sharedIsInstalled);
     };
-
-    const onAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
+    sync();
+    subscribers.add(sync);
 
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
 
-    mediaQuery.addEventListener('change', onDisplayModeChange);
-    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
-    window.addEventListener('appinstalled', onAppInstalled);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
     return () => {
-      mediaQuery.removeEventListener('change', onDisplayModeChange);
-      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', onAppInstalled);
+      subscribers.delete(sync);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
   }, []);
 
   const install = useCallback(async (): Promise<boolean> => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    setDeferredPrompt(null);
+    const promptEvent = sharedDeferredPrompt;
+    if (!promptEvent) return false;
+    await promptEvent.prompt();
+    const { outcome } = await promptEvent.userChoice;
+    sharedDeferredPrompt = null;
     if (outcome === 'accepted') {
-      setIsInstalled(true);
+      sharedIsInstalled = true;
+      notifySubscribers();
       return true;
     }
+    notifySubscribers();
     return false;
-  }, [deferredPrompt]);
+  }, []);
 
   return {
     isInstallable: Boolean(deferredPrompt) && !isInstalled,
