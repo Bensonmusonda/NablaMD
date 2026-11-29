@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { escapeLatexText, markdownToLatex, sanitizeLatexMath } from './latexExport.ts';
+import {
+  escapeLatexText,
+  escapeLatexUrl,
+  markdownToLatex,
+  sanitizeLatexMath,
+} from './latexExport.ts';
 
 describe('markdownToLatex — document structure & escaping', () => {
   it('produces a complete compilable LaTeX document with escaped title and empty \\author{}', () => {
@@ -241,6 +246,38 @@ describe('markdownToLatex — math security sanitization', () => {
     assert.ok(tex.includes('$\\text{[invalid math]}$'));
     assert.ok(tex.includes('$x + 10\\%$'));
   });
+
+  it('restricts link URLs to http:, https:, and mailto: and renders disallowed schemes as plain text', () => {
+    assert.equal(escapeLatexUrl('run:calc.exe'), null);
+    assert.equal(escapeLatexUrl('file:///etc/passwd'), null);
+    assert.equal(escapeLatexUrl('javascript:alert(1)'), null);
+    assert.equal(escapeLatexUrl('  JAVASCRIPT:alert(1)  '), null);
+    assert.equal(escapeLatexUrl('data:text/html,<script>alert(1)</script>'), null);
+    assert.equal(escapeLatexUrl('  HTTPS://example.com/a#b%20c  '), 'HTTPS://example.com/a\\#b\\%20c');
+    assert.equal(escapeLatexUrl('http://example.org/test'), 'http://example.org/test');
+    assert.equal(escapeLatexUrl('MAILTO:user@example.com'), 'MAILTO:user@example.com');
+
+    const md = [
+      'Exec: [Launch Calc](run:calc.exe)',
+      'Local: [Secret File](file:///etc/passwd)',
+      'Script: [Click Me](javascript:alert(1))',
+      'Data: [Inline Payload](data:text/plain,hi)',
+      'Safe: [Docs](https://example.com/guide?v=1#top)',
+      'Email: [Contact](mailto:team@example.com)',
+    ].join('\n\n');
+
+    const tex = markdownToLatex(md, 'URL Security');
+    assert.ok(!tex.includes('run:calc.exe'));
+    assert.ok(!tex.includes('file:///etc/passwd'));
+    assert.ok(!tex.includes('javascript:alert(1)'));
+    assert.ok(!tex.includes('data:text/plain'));
+    assert.ok(tex.includes('Exec: Launch Calc'));
+    assert.ok(tex.includes('Local: Secret File'));
+    assert.ok(tex.includes('Script: Click Me'));
+    assert.ok(tex.includes('Data: Inline Payload'));
+    assert.ok(tex.includes('Safe: \\href{https://example.com/guide?v=1\\#top}{Docs}'));
+    assert.ok(tex.includes('Email: \\href{mailto:team@example.com}{Contact}'));
+  });
 });
 
 describe('markdownToLatex — Unicode, emoji, nested inline, headings & footnotes', () => {
@@ -292,6 +329,27 @@ describe('markdownToLatex — Unicode, emoji, nested inline, headings & footnote
     const tex = markdownToLatex(md, 'Headings');
     assert.ok(tex.includes('\\subsection{Using the \\texttt{foo\\_bar} function}'));
     assert.ok(!tex.includes('\\verb'));
+  });
+
+  it('wraps math inside section titles with \\texorpdfstring{...}{...} for PDF bookmarks', () => {
+    const md = [
+      '# Energy $E = mc^2$',
+      '## Ratio $\\frac{a_1}{b_2} = \\alpha$',
+      '### Proof that a ≠ b',
+    ].join('\n\n');
+    const tex = markdownToLatex(md, 'Math Headings');
+    assert.ok(
+      tex.includes('\\section{Energy \\texorpdfstring{$E = mc^2$}{E = mc^2}}'),
+      `Actual output:\n${tex}`
+    );
+    assert.ok(
+      tex.includes('\\subsection{Ratio \\texorpdfstring{$\\frac{a_1}{b_2} = \\alpha$}{a_1/b_2 = alpha}}'),
+      `Actual output:\n${tex}`
+    );
+    assert.ok(
+      tex.includes('\\subsubsection{Proof that a \\texorpdfstring{$\\neq$}{neq} b}'),
+      `Actual output:\n${tex}`
+    );
   });
 
   it('converts footnotes with definitions to \\footnote{...} and removes orphan/unused footnotes cleanly', () => {

@@ -427,7 +427,11 @@ function isSafePdflatexChar(ch: string): boolean {
   return false;
 }
 
-function escapeLatexTextInternal(text: string, state?: ConversionState): string {
+function escapeLatexTextInternal(
+  text: string,
+  state?: ConversionState,
+  inHeading = false
+): string {
   let out = '';
   for (const grapheme of splitGraphemes(text)) {
     const escaped = LATEX_ESCAPE_MAP[grapheme];
@@ -437,7 +441,12 @@ function escapeLatexTextInternal(text: string, state?: ConversionState): string 
     }
     const mapped = UNICODE_TEXT_MAP[grapheme];
     if (mapped !== undefined) {
-      out += mapped;
+      if (inHeading && mapped.startsWith('$') && mapped.endsWith('$') && mapped.length > 2) {
+        const innerMath = mapped.slice(1, -1);
+        out += `\\texorpdfstring{${mapped}}{${mathToPdfBookmark(innerMath)}}`;
+      } else {
+        out += mapped;
+      }
       continue;
     }
     if (isSafePdflatexChar(grapheme)) {
@@ -477,9 +486,24 @@ function sanitizeVerbatimText(text: string, state?: ConversionState): string {
   return out;
 }
 
-function escapeLatexUrl(url: string, state?: ConversionState): string {
+const ALLOWED_URL_SCHEME_RE = /^(?:https?:|mailto:)/i;
+
+/**
+ * Validates and escapes a URL for LaTeX \href{...}{...}.
+ * Allows ONLY http:, https:, and mailto: (case-insensitive after trimming).
+ * Returns null for any other scheme (run:, file:, javascript:, data:, relative, etc.).
+ */
+export function escapeLatexUrl(url: string, state?: ConversionState): string | null {
+  const trimmed = url.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return null;
+  }
+  if (!ALLOWED_URL_SCHEME_RE.test(trimmed)) {
+    return null;
+  }
+
   let out = '';
-  for (const grapheme of splitGraphemes(url.trim())) {
+  for (const grapheme of splitGraphemes(trimmed)) {
     if (grapheme === '\\') out += '\\textbackslash{}';
     else if (grapheme === '%') out += '\\%';
     else if (grapheme === '#') out += '\\#';
@@ -492,6 +516,44 @@ function escapeLatexUrl(url: string, state?: ConversionState): string {
     }
   }
   return out;
+}
+
+/**
+ * Converts a sanitized LaTeX math expression into a safe plain-text fallback
+ * suitable as the second (PDF bookmark) argument of \texorpdfstring{...}{...}.
+ */
+function mathToPdfBookmark(sanitizedMath: string): string {
+  let text = sanitizedMath;
+  // Simplify common structural math macros for readable PDF bookmarks
+  let prev = '';
+  while (prev !== text) {
+    prev = text;
+    text = text
+      .replace(/\\(?:text|textrm|textbf|textit|textsf|texttt|textup|textnormal|mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|mathfrak|mathscr|operatorname)\{([^{}]*)\}/g, '$1')
+      .replace(/\\(?:frac|dfrac|tfrac|cfrac)\{([^{}]*)\}\{([^{}]*)\}/g, '$1/$2')
+      .replace(/\\sqrt(?:\[[^\]]*\])?\{([^{}]*)\}/g, 'sqrt($1)');
+  }
+  // Remove remaining control sequence backslashes and grouping braces
+  text = text
+    .replace(/\\([A-Za-z]+)/g, '$1')
+    .replace(/\\([^A-Za-z\s])/g, '$1')
+    .replace(/[{}]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Escape any TeX-scanner-breaking characters for the second arg of \texorpdfstring
+  let safe = '';
+  for (const ch of Array.from(text)) {
+    if (ch === '%') safe += '\\%';
+    else if (ch === '#') safe += '\\#';
+    else if (ch === '$') safe += '\\$';
+    else if (ch === '&') safe += '\\&';
+    else if (ch === '~') safe += ' ';
+    else if (ch === '\\') safe += '';
+    else if (isSafePdflatexChar(ch)) safe += ch;
+    else safe += '?';
+  }
+  return safe;
 }
 
 function sanitizeCommentText(text: string, state?: ConversionState): string {
@@ -1179,6 +1241,7 @@ function parseInlineAst(text: string): InlineNode[] {
 interface InlineOptions {
   allowVerb: boolean;
   state: ConversionState;
+  inHeading?: boolean;
   activeFootnotes?: Set<string>;
 }
 
@@ -1188,7 +1251,7 @@ function renderInlineNodes(nodes: InlineNode[], opts: InlineOptions): string {
   for (const node of nodes) {
     switch (node.type) {
       case 'text':
-        out += escapeLatexTextInternal(node.value, opts.state);
+        out += escapeLatexTextInternal(node.value, opts.state, Boolean(opts.inHeading));
         break;
       case 'raw':
         out += node.value;
@@ -1198,7 +1261,12 @@ function renderInlineNodes(nodes: InlineNode[], opts: InlineOptions): string {
         break;
       case 'math': {
         const sanitized = sanitizeLatexMath(node.value, opts.state);
-        out += node.display ? `$$${sanitized}$$` : `$${sanitized}$`;
+        if (opts.inHeading) {
+          const mathTex = `$${sanitized}$`;
+          out += `\\texorpdfstring{${mathTex}}{${mathToPdfBookmark(sanitized)}}`;
+        } else {
+          out += node.display ? `$$${sanitized}$$` : `$${sanitized}$`;
+        }
         break;
       }
       case 'image': {
@@ -1215,8 +1283,9 @@ function renderInlineNodes(nodes: InlineNode[], opts: InlineOptions): string {
       }
       case 'link': {
         const renderedLabel = renderInlineNodes(node.children, { ...opts, allowVerb: false });
-        if (node.url) {
-          out += `\\href{${escapeLatexUrl(node.url, opts.state)}}{${renderedLabel}}`;
+        const safeUrl = node.url ? escapeLatexUrl(node.url, opts.state) : null;
+        if (safeUrl) {
+          out += `\\href{${safeUrl}}{${renderedLabel}}`;
         } else {
           out += renderedLabel;
         }
@@ -1791,11 +1860,16 @@ function convertBlocks(markdown: string, state: ConversionState): string {
       continue;
     }
 
-    // 3. ATX Heading (# .. ######) — never allow \verb inside heading arguments
+    // 3. ATX Heading (# .. ######) — never allow \verb inside heading arguments,
+    // and wrap math in \texorpdfstring{...}{...} for clean hyperref PDF bookmarks
     const headingMatch = line.match(/^(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      const content = convertInlineMarkdown(headingMatch[2].trim(), { allowVerb: false, state });
+      const content = convertInlineMarkdown(headingMatch[2].trim(), {
+        allowVerb: false,
+        inHeading: true,
+        state,
+      });
       const cmd =
         level === 1
           ? '\\section'
