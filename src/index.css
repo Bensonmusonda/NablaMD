@@ -12,24 +12,45 @@
 :root {
   color-scheme: light;
   background-color: #fafafa;
+  --folio-accent: #b45309;
+  --folio-accent-hover: #92400e;
+  --folio-accent-soft: rgba(180, 83, 9, 0.12);
+  --folio-accent-fg: #92400e;
+}
+
+.dark {
+  color-scheme: dark;
+  background-color: #0e0f12;
+  --folio-accent: #f59e0b;
+  --folio-accent-hover: #fbbf24;
+  --folio-accent-soft: rgba(245, 158, 11, 0.16);
+  --folio-accent-fg: #fcd34d;
+}
+
+.sepia {
+  color-scheme: light;
+  background-color: #f5efe2;
+  --folio-accent: #9a4a0c;
+  --folio-accent-hover: #7c3a08;
+  --folio-accent-soft: rgba(154, 74, 12, 0.13);
+  --folio-accent-fg: #7c3a08;
+}
+
+:root[data-accent="cobalt"] {
   --folio-accent: #2563eb;
   --folio-accent-hover: #1d4ed8;
   --folio-accent-soft: rgba(37, 99, 235, 0.1);
   --folio-accent-fg: #1d4ed8;
 }
 
-.dark {
-  color-scheme: dark;
-  background-color: #0e0f12;
+.dark[data-accent="cobalt"] {
   --folio-accent: #3b82f6;
   --folio-accent-hover: #60a5fa;
   --folio-accent-soft: rgba(59, 130, 246, 0.16);
   --folio-accent-fg: #93c5fd;
 }
 
-.sepia {
-  color-scheme: light;
-  background-color: #f5efe2;
+.sepia[data-accent="cobalt"] {
   --folio-accent: #1d4ed8;
   --folio-accent-hover: #1e40af;
   --folio-accent-soft: rgba(29, 78, 216, 0.1);

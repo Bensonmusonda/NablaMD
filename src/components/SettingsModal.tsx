@@ -960,16 +960,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {(
                           [
                             {
-                              id: 'roboto',
-                              label: 'Roboto',
-                              tag: 'Default',
-                              sampleClass: 'font-editor',
-                            },
-                            {
                               id: 'serif',
                               label: 'Lora Serif',
-                              tag: 'Editorial',
+                              tag: 'Default',
                               sampleClass: 'font-serif',
+                            },
+                            {
+                              id: 'roboto',
+                              label: 'Roboto',
+                              tag: 'Clean',
+                              sampleClass: 'font-editor',
                             },
                             {
                               id: 'sans',

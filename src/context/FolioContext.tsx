@@ -315,9 +315,9 @@ function loadLocalSnapshot(): LocalSnapshot {
   const cachedPrefs = loadCachedPreferences();
   const fallback: LocalSnapshot = {
     ...starter,
-    theme: cachedPrefs.theme || 'system',
-    accentPalette: cachedPrefs.accentPalette || 'cobalt',
-    proseFont: cachedPrefs.proseFont || 'roboto',
+    theme: cachedPrefs.theme || 'light',
+    accentPalette: cachedPrefs.accentPalette || 'amber',
+    proseFont: cachedPrefs.proseFont || 'serif',
     editorMode: 'live',
     activeWorkspaceId: starter.workspaces[0].id,
     activeDocumentId: starter.documents[0].id,
@@ -361,13 +361,13 @@ function loadLocalSnapshot(): LocalSnapshot {
       plugins: parsed.plugins?.length ? parsed.plugins : starter.plugins,
       theme:
         cachedPrefs.theme ||
-        (isValidThemeMode(parsed.theme) ? parsed.theme : 'system'),
+        (isValidThemeMode(parsed.theme) ? parsed.theme : 'light'),
       accentPalette:
         cachedPrefs.accentPalette ||
-        (isAccentPaletteId(parsed.accentPalette) ? parsed.accentPalette : 'cobalt'),
+        (isAccentPaletteId(parsed.accentPalette) ? parsed.accentPalette : 'amber'),
       proseFont:
         cachedPrefs.proseFont ||
-        (isValidProseFont(parsed.proseFont) ? parsed.proseFont : 'roboto'),
+        (isValidProseFont(parsed.proseFont) ? parsed.proseFont : 'serif'),
       editorMode: parsed.editorMode || 'live',
       activeWorkspaceId: parsed.activeWorkspaceId || parsed.workspaces[0].id,
       activeDocumentId: parsed.activeDocumentId || docs[0].id,

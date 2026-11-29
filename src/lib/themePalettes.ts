@@ -10,9 +10,16 @@ export interface AccentPaletteOption {
 
 export const ACCENT_PALETTES: AccentPaletteOption[] = [
   {
+    id: 'amber',
+    name: 'Amber Ochre',
+    tagline: 'Default',
+    description: 'Warm burnt sienna and honey gold — pairs especially well with paper and sepia.',
+    swatches: ['#B45309', '#F59E0B', '#FEF3C7'],
+  },
+  {
     id: 'cobalt',
     name: 'Cobalt Ink',
-    tagline: 'Default',
+    tagline: 'Classic',
     description: 'Crisp editorial blue tuned for high contrast across paper and obsidian.',
     swatches: ['#2563EB', '#60A5FA', '#DBEAFE'],
   },
@@ -36,13 +43,6 @@ export const ACCENT_PALETTES: AccentPaletteOption[] = [
     tagline: 'Organic',
     description: 'Grounded eucalyptus and deep teal hues with quiet studio balance.',
     swatches: ['#0F766E', '#2DD4BF', '#CCFBF1'],
-  },
-  {
-    id: 'amber',
-    name: 'Amber Ochre',
-    tagline: 'Warm',
-    description: 'Warm burnt sienna and honey gold — pairs especially well with Sepia.',
-    swatches: ['#B45309', '#F59E0B', '#FEF3C7'],
   },
 ];
 

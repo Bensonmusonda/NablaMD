@@ -23,7 +23,8 @@
               if (!accent && parsed && parsed.accentPalette) accent = parsed.accentPalette;
             }
           }
-          if (!theme) theme = 'system';
+          if (!theme) theme = 'light';
+          if (!accent) accent = 'amber';
           var sysDark =
             window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           var isDark = theme === 'dark' || (theme === 'system' && sysDark);
@@ -32,7 +33,7 @@
           root.classList.toggle('dark', isDark);
           root.classList.toggle('sepia', isSepia);
           root.style.colorScheme = isDark ? 'dark' : 'light';
-          if (accent) root.setAttribute('data-accent', accent);
+          root.setAttribute('data-accent', accent);
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) {
             meta.setAttribute('content', isDark ? '#0E0F12' : isSepia ? '#F5EFE2' : '#FAFAFA');
