@@ -20,7 +20,7 @@ export const NablaIcon: React.FC<NablaIconProps> = ({ className = 'h-[21px] w-au
       fillRule="evenodd"
       clipRule="evenodd"
       d="M26 20H336L181 356L26 20ZM99.67 46L197.52 258.12L295.37 46H99.67Z"
-      className="fill-[#B45309] sepia:fill-[#9A4A0C] dark:fill-[#D97706]"
+      className="fill-[var(--folio-accent)] transition-colors"
     />
     <path
       fillRule="evenodd"
