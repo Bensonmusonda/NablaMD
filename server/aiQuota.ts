@@ -94,13 +94,27 @@ export function getUtcPeriodKeys(now = new Date()): {
 /**
  * Authoritatively computes action kind and credit cost on the server.
  * Never trusts client-supplied cost or mode labels.
+ *
+ * Vision cost scales linearly with attached images:
+ *   1 image = visionCost (5), each additional image = +additionalImageCost (+2).
  */
 export function computeRequestCost(params: {
-  hasImage: boolean;
+  hasImage?: boolean;
+  imageCount?: number;
   reasoning?: string;
 }): { action: AiActionKind; cost: number } {
-  if (params.hasImage) {
-    return { action: 'vision', cost: AI_LIMITS_CONFIG.actionCosts.vision };
+  const count =
+    typeof params.imageCount === 'number' && Number.isFinite(params.imageCount)
+      ? Math.max(0, Math.floor(params.imageCount))
+      : params.hasImage
+        ? 1
+        : 0;
+
+  if (count >= 1) {
+    const cost =
+      AI_LIMITS_CONFIG.actionCosts.vision +
+      AI_LIMITS_CONFIG.photoToNote.additionalImageCost * (count - 1);
+    return { action: 'vision', cost };
   }
   if (params.reasoning === 'deep') {
     return { action: 'deepReasoning', cost: AI_LIMITS_CONFIG.actionCosts.deepReasoning };
@@ -114,8 +128,11 @@ export interface UserUsageSummary {
   remaining: number;
   resetsAt: string;
   actionCosts: typeof AI_LIMITS_CONFIG.actionCosts;
+  additionalImageCost: number;
+  maxImagesPerRequest: number;
   maxInputChars: number;
   maxImageBytes: number;
+  maxTotalImageBytes: number;
 }
 
 export async function getUserUsageSummary(uid: string, plan: PlanId): Promise<UserUsageSummary> {
@@ -134,8 +151,11 @@ export async function getUserUsageSummary(uid: string, plan: PlanId): Promise<Us
     remaining,
     resetsAt,
     actionCosts: AI_LIMITS_CONFIG.actionCosts,
+    additionalImageCost: AI_LIMITS_CONFIG.photoToNote.additionalImageCost,
+    maxImagesPerRequest: AI_LIMITS_CONFIG.photoToNote.maxImagesPerRequest,
     maxInputChars: AI_LIMITS_CONFIG.maxInputChars,
     maxImageBytes: AI_LIMITS_CONFIG.maxImageBytes,
+    maxTotalImageBytes: AI_LIMITS_CONFIG.photoToNote.maxTotalImageBytes,
   };
 }
 

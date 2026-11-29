@@ -9,7 +9,10 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { getPlanLimits } from './shared/plans.ts';
 import { AI_LIMITS_CONFIG } from './server/aiLimits.ts';
 import {
-  computeRequestCost,
+  type AiChatRequestBody,
+  prepareAiChatRequest,
+} from './server/aiChatLogic.ts';
+import {
   consumePerMinuteToken,
   type CreditReservation,
   getUserUsageSummary,
@@ -53,39 +56,6 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-interface ChatTurn {
-  role: 'user' | 'model';
-  text: string;
-}
-
-interface WorkspaceNoteSnippet {
-  title: string;
-  folder?: string;
-  snippet: string;
-}
-
-interface AiImageAttachmentPayload {
-  data?: string;
-  mimeType?: string;
-}
-
-interface AiChatRequestBody {
-  messages?: ChatTurn[];
-  scope?: 'note' | 'selection' | 'workspace';
-  reasoning?: 'quick' | 'deep';
-  action?: string;
-  image?: AiImageAttachmentPayload | null;
-  note?: {
-    id?: string;
-    title?: string;
-    content?: string;
-  } | null;
-  selectedText?: string;
-  workspaceName?: string;
-  workspaceTitles?: string[];
-  workspaceNotes?: WorkspaceNoteSnippet[];
-}
-
 interface UsageMetadataSnapshot {
   promptTokenCount?: number;
   candidatesTokenCount?: number;
@@ -110,91 +80,6 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
-}
-
-function buildContextMarkdown(body: AiChatRequestBody, maxContextChars: number): string {
-  const limits = AI_LIMITS_CONFIG.contextLimits;
-  const sections: string[] = [];
-
-  if (body.workspaceName) {
-    sections.push(
-      `Active Workspace: ${String(body.workspaceName).slice(0, limits.workspaceNameChars)}`
-    );
-  }
-
-  if (Array.isArray(body.workspaceTitles) && body.workspaceTitles.length > 0) {
-    const cappedTitles = body.workspaceTitles
-      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-      .slice(0, limits.maxWorkspaceTitles)
-      .map((t) => t.slice(0, limits.workspaceTitleChars));
-    if (cappedTitles.length > 0) {
-      sections.push(
-        `Workspace Notes (valid [[Wiki-Link]] targets):\n${cappedTitles.map((t) => `- [[${t}]]`).join('\n')}`
-      );
-    }
-  }
-
-  if (body.note) {
-    const title =
-      typeof body.note.title === 'string'
-        ? body.note.title.trim().slice(0, limits.noteTitleChars)
-        : '';
-    const content =
-      typeof body.note.content === 'string'
-        ? body.note.content.slice(0, limits.noteContentChars)
-        : '';
-    sections.push(
-      `Active Note Title: ${title || 'Untitled Note'}\nActive Note Markdown:\n\`\`\`markdown\n${content}\n\`\`\``
-    );
-  } else {
-    sections.push('Active Note: None currently open.');
-  }
-
-  if (typeof body.selectedText === 'string' && body.selectedText.trim()) {
-    sections.push(
-      `Focused Editor Selection:\n\`\`\`markdown\n${body.selectedText.slice(0, limits.selectedTextChars)}\n\`\`\``
-    );
-  }
-
-  if (
-    body.scope === 'workspace' &&
-    Array.isArray(body.workspaceNotes) &&
-    body.workspaceNotes.length > 0
-  ) {
-    const formatted = body.workspaceNotes
-      .slice(0, limits.maxWorkspaceNotes)
-      .filter((item) => item && typeof item.title === 'string' && typeof item.snippet === 'string')
-      .map((item) => {
-        const loc = item.folder ? `${item.folder}/${item.title}` : item.title;
-        return `### ${loc.slice(0, limits.workspaceNoteLocationChars)}\n${item.snippet.slice(0, limits.workspaceNoteSnippetChars)}`;
-      })
-      .join('\n\n');
-    if (formatted) {
-      sections.push(`Other Notes in Workspace:\n${formatted}`);
-    }
-  }
-
-  const joined = sections.join('\n\n---\n\n');
-  return joined.length > maxContextChars ? joined.slice(0, maxContextChars) : joined;
-}
-
-function buildSystemInstruction(body: AiChatRequestBody): string {
-  const scopeNote =
-    body.scope === 'selection' && body.selectedText?.trim()
-      ? 'Prioritize the user’s Focused Editor Selection, while keeping the rest of the active note as surrounding context.'
-      : body.scope === 'workspace'
-        ? 'Synthesize across the active note and the provided Workspace Notes when helpful, citing note names as [[Note Title]] wiki-links.'
-        : 'Focus primarily on the user’s currently open note.';
-
-  return [
-    'You are the writing and thinking partner inside NablaMD, a minimalist STEM and technical markdown notebook.',
-    scopeNote,
-    'Follow these guidelines strictly:',
-    '- Be crisp, practical, and respectful of the user’s voice. Never invent facts that are not in the user’s notes or general knowledge.',
-    '- When producing prose, outlines, summaries, action items, tables, YAML properties, or LaTeX intended to go into the note, write clean NablaMD-compatible Markdown directly (GFM tables, task lists `- [ ]`, callouts `> [!note] ...`, highlights `==text==`, inline math `$...$`, block math `$$...$$`, YAML frontmatter `---`, and `[[Wiki-Links]]` matching existing workspace titles when relevant).',
-    '- If the user asks for a rewrite or generated section/table/properties/formula that they will apply or insert into their note, put the ready-to-insert Markdown cleanly so they can insert or apply it in one click, avoiding unnecessary filler.',
-    '- For explanatory questions, answer clearly with structured markdown headings/lists/math where appropriate.',
-  ].join('\n');
 }
 
 function unwrapErrorMessage(raw: string): { status?: number; message: string } {
@@ -397,65 +282,6 @@ async function generateConversationTitle(
     clearTimeout(timer);
     opts.parentSignal.removeEventListener('abort', onParentAbort);
   }
-}
-
-function validateAndDecodeImageAttachment(
-  image: AiImageAttachmentPayload | null | undefined
-):
-  | { ok: true; value: { mimeType: string; base64Data: string; sizeBytes: number } | null }
-  | { ok: false; status: number; error: string } {
-  if (!image) return { ok: true, value: null };
-  if (typeof image.data !== 'string' || !image.data.trim()) {
-    return { ok: false, status: 400, error: 'Image attachment data is empty.' };
-  }
-
-  const rawData = image.data.trim();
-  const commaIdx = rawData.startsWith('data:') ? rawData.indexOf(',') : -1;
-  const base64Payload = (commaIdx >= 0 ? rawData.slice(commaIdx + 1) : rawData).replace(/\s+/g, '');
-
-  if (!base64Payload || !/^[A-Za-z0-9+/=]+$/.test(base64Payload)) {
-    return { ok: false, status: 400, error: 'Invalid base64 image encoding.' };
-  }
-
-  // Fast pre-check before decoding full buffer
-  const estimatedBytes = Math.floor((base64Payload.length * 3) / 4);
-  if (estimatedBytes > AI_LIMITS_CONFIG.maxImageBytes + 1024) {
-    return {
-      ok: false,
-      status: 413,
-      error: `Image exceeds the ${Math.round(AI_LIMITS_CONFIG.maxImageBytes / (1024 * 1024))} MB limit.`,
-    };
-  }
-
-  const buf = Buffer.from(base64Payload, 'base64');
-  if (buf.length === 0) {
-    return { ok: false, status: 400, error: 'Image attachment is empty.' };
-  }
-  if (buf.length > AI_LIMITS_CONFIG.maxImageBytes) {
-    return {
-      ok: false,
-      status: 413,
-      error: `Image exceeds the ${Math.round(AI_LIMITS_CONFIG.maxImageBytes / (1024 * 1024))} MB limit.`,
-    };
-  }
-
-  const detectedMime = detectImageMimeFromMagicBytes(buf);
-  if (!detectedMime) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Unsupported image format. Only PNG, JPEG, WebP, and GIF images are supported.',
-    };
-  }
-
-  return {
-    ok: true,
-    value: {
-      mimeType: detectedMime,
-      base64Data: buf.toString('base64'),
-      sizeBytes: buf.length,
-    },
-  };
 }
 
 function normalizeOrigin(raw: string): string | null {
@@ -1203,41 +1029,26 @@ async function startServer() {
       return;
     }
 
-    // 2. INPUT & IMAGE VALIDATION BEFORE SPENDING CREDITS (never trust client size or MIME claims)
+    // 2. ACTION, INPUT & IMAGE VALIDATION BEFORE SPENDING CREDITS
+    //    (whitelisted action only; never trusts client system prompt, cost, size, or MIME claims)
     const body = (req.body || {}) as AiChatRequestBody;
-    const rawMessages = Array.isArray(body.messages) ? body.messages : [];
-    const cleanedMessages = rawMessages
-      .filter(
-        (m): m is ChatTurn =>
-          Boolean(m) &&
-          (m.role === 'user' || m.role === 'model') &&
-          typeof m.text === 'string' &&
-          m.text.trim().length > 0
-      )
-      .slice(-AI_LIMITS_CONFIG.maxHistoryMessages);
-
-    if (
-      cleanedMessages.length === 0 ||
-      cleanedMessages[cleanedMessages.length - 1].role !== 'user'
-    ) {
-      res.status(400).json({ error: 'A user prompt message is required.' });
+    const preparedResult = prepareAiChatRequest(body);
+    if (!preparedResult.ok) {
+      res.status(preparedResult.status).json({ error: preparedResult.error });
       return;
     }
-
-    const totalMessageChars = cleanedMessages.reduce((sum, m) => sum + m.text.length, 0);
-    if (totalMessageChars > AI_LIMITS_CONFIG.maxInputChars) {
-      res.status(413).json({
-        error: `Prompt history exceeds the ${AI_LIMITS_CONFIG.maxInputChars.toLocaleString()} character limit.`,
-      });
-      return;
-    }
-
-    const imageCheck = validateAndDecodeImageAttachment(body.image);
-    if (!imageCheck.ok) {
-      res.status(imageCheck.status).json({ error: imageCheck.error });
-      return;
-    }
-    const validatedImage = imageCheck.value;
+    const prepared = preparedResult.value;
+    const {
+      action: requestAction,
+      billingAction: action,
+      cost,
+      imageCount,
+      systemInstruction,
+      thinkingLevel,
+      contents,
+      cleanedMessages,
+      actionLabel,
+    } = prepared;
 
     // Ensure Gemini API key is configured before consuming rate-limit tokens or credits
     let ai: GoogleGenAI;
@@ -1260,12 +1071,7 @@ async function startServer() {
       return;
     }
 
-    // 4. COMPUTE COST SERVER-SIDE & RESERVE CREDITS IN ONE FIRESTORE TRANSACTION
-    const { action, cost } = computeRequestCost({
-      hasImage: Boolean(validatedImage),
-      reasoning: body.reasoning,
-    });
-
+    // 4. RESERVE SERVER-COMPUTED CREDITS IN ONE FIRESTORE TRANSACTION
     let reservation: CreditReservation;
     try {
       const reserveResult = await reserveCredits(user.uid, cost);
@@ -1303,33 +1109,7 @@ async function startServer() {
       return;
     }
 
-    // 5. PREPARE GEMINI REQUEST WITH SERVER-SIDE LIMITS & TIMEOUT
-    const remainingContextBudget = Math.max(
-      AI_LIMITS_CONFIG.minContextChars,
-      AI_LIMITS_CONFIG.maxInputChars - totalMessageChars
-    );
-    const contextBlock = buildContextMarkdown(body, remainingContextBudget);
-    const systemInstruction = `${buildSystemInstruction(body)}\n\n## Current Notebook Context\n${contextBlock}`;
-    const thinkingLevel = body.reasoning === 'deep' ? ThinkingLevel.HIGH : ThinkingLevel.LOW;
-
-    const contents = cleanedMessages.map((turn, idx) => {
-      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
-        { text: turn.text },
-      ];
-      if (validatedImage && idx === cleanedMessages.length - 1 && turn.role === 'user') {
-        parts.push({
-          inlineData: {
-            mimeType: validatedImage.mimeType,
-            data: validatedImage.base64Data,
-          },
-        });
-      }
-      return {
-        role: turn.role,
-        parts,
-      };
-    });
-
+    // 5. STREAM GEMINI RESPONSE WITH SERVER-SIDE LIMITS & TIMEOUT
     const abortController = new AbortController();
     const clientAbortController = new AbortController();
     let clientClosed = false;
@@ -1475,6 +1255,8 @@ async function startServer() {
           uid: user.uid,
           plan: reservation.plan,
           action,
+          requestAction,
+          imageCount,
           cost,
           refunded,
           model: AI_LIMITS_CONFIG.modelId,
@@ -1522,7 +1304,7 @@ async function startServer() {
               userPrompt: cleanedMessages[0].text,
               assistantReply: assistantTextForTitle,
               noteTitle: typeof body.note?.title === 'string' ? body.note.title : undefined,
-              actionLabel: typeof body.action === 'string' ? body.action : undefined,
+              actionLabel,
               parentSignal: clientAbortController.signal,
             });
             if (generatedTitle && !clientClosed) {

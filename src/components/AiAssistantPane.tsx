@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   BookOpenText,
+  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -22,6 +24,7 @@ import {
   MoreHorizontal,
   PenLine,
   Pencil,
+  Plus,
   RefreshCw,
   Replace,
   RotateCcw,
@@ -34,6 +37,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { countUnclearMarkers } from '../../shared/unclearMarkers';
 import { useFolio } from '../context/FolioContext';
 import {
   AiChatSummary,
@@ -48,6 +52,7 @@ import {
   renameUserAiChat,
   subscribeUserAiChats,
 } from '../lib/aiChats';
+import { downscaleImageForVision } from '../lib/imageDownscale';
 import { compileActivePlugins } from '../lib/pluginEngine';
 import { AiAssistantIcon } from './AiAssistantIcon';
 import { AiMarkdownMessage } from './AiMarkdownMessage';
@@ -57,6 +62,7 @@ import { EditorSelectionSnapshot } from './LiveMarkdownEditor';
 export type AiContextScope = 'note' | 'selection' | 'workspace';
 export type AiReasoningMode = 'quick' | 'deep';
 export type AiApplyMode = 'insert' | 'replace-selection' | 'replace-note' | 'prepend-properties';
+export type AiServerAction = 'chat' | 'photoToNote';
 
 interface MessageRollbackState {
   docId: string;
@@ -70,6 +76,7 @@ interface AiChatMessage {
   role: 'user' | 'model';
   text: string;
   actionLabel?: string;
+  requestAction?: AiServerAction;
   preferredApply?: AiApplyMode;
   selectionUsed?: EditorSelectionSnapshot | null;
   statusNotice?: string;
@@ -77,6 +84,8 @@ interface AiChatMessage {
   appliedNotice?: string;
   hasImage?: boolean;
   imagePreviewUrl?: string;
+  imagePreviewUrls?: string[];
+  retryImages?: AttachedImageDraft[];
   rollback?: MessageRollbackState;
   seq: number;
 }
@@ -91,11 +100,15 @@ interface AiUsageState {
     deepReasoning: number;
     vision: number;
   };
+  additionalImageCost?: number;
+  maxImagesPerRequest?: number;
   maxInputChars: number;
   maxImageBytes: number;
+  maxTotalImageBytes?: number;
 }
 
 interface AttachedImageDraft {
+  id: string;
   name: string;
   mimeType: string;
   dataUrl: string;
@@ -133,6 +146,9 @@ const DEFAULT_PANE_WIDTH = 388;
 const MIN_PANE_WIDTH = 310;
 const MAX_PANE_WIDTH = 560;
 const DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_IMAGES_PER_REQUEST = 5;
+const DEFAULT_ADDITIONAL_IMAGE_COST = 2;
 
 function loadStoredPaneWidth(): number {
   try {
@@ -358,7 +374,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   } | null>(null);
 
   const [promptInput, setPromptInput] = useState('');
-  const [attachedImage, setAttachedImage] = useState<AttachedImageDraft | null>(null);
+  const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>([]);
+  const [composerAction, setComposerAction] = useState<AiServerAction>('chat');
+  const [isProcessingImages, setIsProcessingImages] = useState(false);
+  const [draggedImageIdx, setDraggedImageIdx] = useState<number | null>(null);
+  const [unclearNavByMsgId, setUnclearNavByMsgId] = useState<Record<string, number>>({});
   const [isStreaming, setIsStreaming] = useState(false);
   const [showActionsBar, setShowActionsBar] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -381,6 +401,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingPickerModeRef = useRef<AiServerAction>('chat');
+  const messageBodyRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const isVerifiedUser = Boolean(user && user.emailVerified);
 
@@ -455,7 +477,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       setUsageError(null);
       setQuotaExhaustedNotice(null);
       setPaneView('chat');
-      setAttachedImage(null);
+      setAttachedImages([]);
+      setComposerAction('chat');
+      setUnclearNavByMsgId({});
     }
   }, [user?.uid]);
 
@@ -562,12 +586,17 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
   const canModifyActiveNote = Boolean(activeDocument) && editorMode !== 'read';
 
+  const maxImagesPerRequest = usage?.maxImagesPerRequest ?? DEFAULT_MAX_IMAGES_PER_REQUEST;
+  const additionalImageCost = usage?.additionalImageCost ?? DEFAULT_ADDITIONAL_IMAGE_COST;
+
   const currentEstimatedCost = useMemo(() => {
     const costs = usage?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 };
-    if (attachedImage) return costs.vision;
+    if (attachedImages.length > 0) {
+      return costs.vision + additionalImageCost * (attachedImages.length - 1);
+    }
     if (reasoning === 'deep') return costs.deepReasoning;
     return costs.chat;
-  }, [attachedImage, reasoning, usage?.actionCosts]);
+  }, [additionalImageCost, attachedImages.length, reasoning, usage?.actionCosts]);
 
   const filteredChats = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -630,7 +659,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     setMessages([]);
     setShowActionsBar(false);
     setPaneView('chat');
-    setAttachedImage(null);
+    setAttachedImages([]);
+    setComposerAction('chat');
+    setUnclearNavByMsgId({});
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [stopGeneration]);
 
@@ -733,40 +764,148 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     ];
   }, [chatMenuState, handleDeleteSavedChat]);
 
-  const handlePickImageFile = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
+  const openImagePicker = useCallback((mode: AiServerAction) => {
+    pendingPickerModeRef.current = mode;
+    imageInputRef.current?.click();
+  }, []);
+
+  const removeAttachedImage = useCallback((imageId: string) => {
+    setAttachedImages((prev) => {
+      const next = prev.filter((img) => img.id !== imageId);
+      if (next.length === 0) {
+        setComposerAction('chat');
+      }
+      return next;
+    });
+  }, []);
+
+  const moveAttachedImage = useCallback((fromIdx: number, toIdx: number) => {
+    setAttachedImages((prev) => {
+      if (
+        fromIdx === toIdx ||
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= prev.length ||
+        toIdx >= prev.length
+      ) {
+        return prev;
+      }
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handlePickImageFiles = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const fileList = Array.from(e.target.files ?? []);
       e.target.value = '';
-      if (!file) return;
+      if (fileList.length === 0) return;
 
-      const maxBytes = usage?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
-      if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
-        showToast('Only PNG, JPEG, WebP, or GIF images are supported');
+      const requestedMode = pendingPickerModeRef.current;
+      const maxImages = usage?.maxImagesPerRequest ?? DEFAULT_MAX_IMAGES_PER_REQUEST;
+      const maxPerImageBytes = usage?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+      const maxTotalBytes = usage?.maxTotalImageBytes ?? DEFAULT_MAX_TOTAL_IMAGE_BYTES;
+
+      const remainingSlots = Math.max(0, maxImages - attachedImages.length);
+      if (remainingSlots === 0) {
+        showToast(`At most ${maxImages} images can be attached per request`);
         return;
       }
-      if (file.size > maxBytes) {
-        showToast(`Image exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
-        return;
+
+      const filesToProcess = fileList.slice(0, remainingSlots);
+      if (fileList.length > remainingSlots) {
+        showToast(`At most ${maxImages} images per request — extra images were skipped`);
       }
 
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setAttachedImage({
-            name: file.name,
-            mimeType: file.type,
-            dataUrl: reader.result,
-            sizeBytes: file.size,
-          });
+      setIsProcessingImages(true);
+      try {
+        const added: AttachedImageDraft[] = [];
+        let runningTotalBytes = attachedImages.reduce((sum, img) => sum + img.sizeBytes, 0);
+        let firstError: string | null = null;
+
+        for (const file of filesToProcess) {
+          try {
+            const downscaled = await downscaleImageForVision(file, {
+              maxDimensionPx: 1600,
+              maxBytes: maxPerImageBytes,
+            });
+            if (runningTotalBytes + downscaled.sizeBytes > maxTotalBytes) {
+              firstError =
+                firstError ||
+                `Combined image size exceeds the ${Math.round(maxTotalBytes / (1024 * 1024))} MB limit`;
+              continue;
+            }
+            runningTotalBytes += downscaled.sizeBytes;
+            added.push({
+              id: downscaled.id,
+              name: downscaled.name,
+              mimeType: downscaled.mimeType,
+              dataUrl: downscaled.dataUrl,
+              sizeBytes: downscaled.sizeBytes,
+            });
+          } catch (err) {
+            firstError =
+              firstError ||
+              (err instanceof Error && err.message
+                ? err.message
+                : 'Only PNG, JPEG, or WebP images are supported');
+          }
         }
-      };
-      reader.onerror = () => {
-        showToast('Failed to read image file');
-      };
-      reader.readAsDataURL(file);
+
+        if (added.length > 0) {
+          setAttachedImages((prev) => [...prev, ...added].slice(0, maxImages));
+          if (requestedMode === 'photoToNote') {
+            setComposerAction('photoToNote');
+          }
+          requestAnimationFrame(() => inputRef.current?.focus());
+        }
+        if (firstError) {
+          showToast(firstError);
+        }
+      } finally {
+        setIsProcessingImages(false);
+      }
     },
-    [showToast, usage?.maxImageBytes]
+    [
+      attachedImages,
+      showToast,
+      usage?.maxImageBytes,
+      usage?.maxImagesPerRequest,
+      usage?.maxTotalImageBytes,
+    ]
   );
+
+  const jumpToNextUnclear = useCallback((msgId: string) => {
+    const container = messageBodyRefs.current[msgId];
+    if (!container) return;
+    const markers = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-unclear-marker="true"]')
+    );
+    if (markers.length === 0) return;
+
+    setUnclearNavByMsgId((prev) => {
+      const nextIdx = ((prev[msgId] ?? -1) + 1) % markers.length;
+      for (const el of markers) {
+        el.classList.remove(
+          'ring-2',
+          'ring-amber-500',
+          'ring-offset-1',
+          'dark:ring-offset-[#1B1E26]'
+        );
+      }
+      const target = markers[nextIdx];
+      target.classList.add(
+        'ring-2',
+        'ring-amber-500',
+        'ring-offset-1',
+        'dark:ring-offset-[#1B1E26]'
+      );
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return { ...prev, [msgId]: nextIdx };
+    });
+  }, []);
 
   const sendPrompt = useCallback(
     async (
@@ -775,10 +914,18 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         actionLabel?: string;
         preferredApply?: AiApplyMode;
         baseMessages?: AiChatMessage[];
+        requestAction?: AiServerAction;
+        imagesOverride?: AttachedImageDraft[];
       }
     ) => {
+      const pendingImages = options?.imagesOverride ?? attachedImages;
+      const resolvedRequestAction: AiServerAction =
+        options?.requestAction ??
+        (pendingImages.length > 0 && composerAction === 'photoToNote' ? 'photoToNote' : 'chat');
+
       const trimmed = userText.trim();
-      if (!trimmed || isStreaming) return;
+      const canSubmitEmptyText = resolvedRequestAction === 'photoToNote' && pendingImages.length > 0;
+      if ((!trimmed && !canSubmitEmptyText) || isStreaming) return;
 
       if (!user || !user.emailVerified) {
         showToast('Sign in with a verified account to use Nabla Assistant');
@@ -797,17 +944,34 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       const prior = options?.baseMessages ?? messages;
       const nextSeq = prior.length > 0 ? Math.max(...prior.map((m) => m.seq)) + 1 : 0;
 
-      const pendingImage = attachedImage;
       const userMsgId = makeChatEntityId('u');
       const modelMsgId = makeChatEntityId('m');
+      const resolvedActionLabel =
+        options?.actionLabel ||
+        (resolvedRequestAction === 'photoToNote'
+          ? pendingImages.length > 1
+            ? `Photo to note (${pendingImages.length} images)`
+            : 'Photo to note'
+          : undefined);
+
+      const displayPromptText =
+        trimmed ||
+        (resolvedRequestAction === 'photoToNote'
+          ? pendingImages.length > 1
+            ? `Transcribe ${pendingImages.length} photos to Markdown`
+            : 'Transcribe photo to Markdown'
+          : '');
 
       const userMessage: AiChatMessage = {
         id: userMsgId,
         role: 'user',
-        text: trimmed,
-        actionLabel: options?.actionLabel,
-        hasImage: Boolean(pendingImage),
-        imagePreviewUrl: pendingImage?.dataUrl,
+        text: displayPromptText,
+        actionLabel: resolvedActionLabel,
+        requestAction: resolvedRequestAction,
+        hasImage: pendingImages.length > 0,
+        imagePreviewUrl: pendingImages[0]?.dataUrl,
+        imagePreviewUrls: pendingImages.map((img) => img.dataUrl),
+        retryImages: pendingImages.length > 0 ? pendingImages : undefined,
         seq: nextSeq,
       };
 
@@ -820,18 +984,31 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         id: modelMsgId,
         role: 'model',
         text: '',
+        requestAction: resolvedRequestAction,
         preferredApply: resolvedPreferredApply,
         selectionUsed: selectionSnapshot,
+        statusNotice:
+          resolvedRequestAction === 'photoToNote'
+            ? pendingImages.length > 1
+              ? `Transcribing ${pendingImages.length} photos…`
+              : 'Transcribing photo…'
+            : undefined,
         seq: nextSeq + 1,
       };
 
-      const historyForApi = [...prior, userMessage]
-        .filter((m) => m.text.trim().length > 0 && !m.error)
-        .map((m) => ({ role: m.role, text: m.text }));
+      const historyForApi =
+        resolvedRequestAction === 'photoToNote'
+          ? trimmed
+            ? [{ role: 'user' as const, text: trimmed }]
+            : []
+          : [...prior, userMessage]
+              .filter((m) => m.text.trim().length > 0 && !m.error)
+              .map((m) => ({ role: m.role, text: m.text }));
 
       setMessages([...prior, userMessage, modelPlaceholder]);
       setPromptInput('');
-      setAttachedImage(null);
+      setAttachedImages([]);
+      setComposerAction('chat');
       if (inputRef.current) {
         inputRef.current.style.height = 'auto';
       }
@@ -870,13 +1047,15 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             messages: historyForApi,
             scope,
             reasoning,
-            action: options?.actionLabel,
-            image: pendingImage
-              ? {
-                  data: pendingImage.dataUrl,
-                  mimeType: pendingImage.mimeType,
-                }
-              : null,
+            action: resolvedRequestAction,
+            actionLabel: resolvedActionLabel,
+            images:
+              pendingImages.length > 0
+                ? pendingImages.map((img) => ({
+                    data: img.dataUrl,
+                    mimeType: img.mimeType,
+                  }))
+                : undefined,
             note: activeDocument
               ? {
                   id: activeDocument.id,
@@ -983,8 +1162,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           const isNewChat = !activeChatId;
           const chatId = activeChatId || makeChatEntityId('chat');
           const fallbackTitle = deriveChatTitleFromPrompt(
-            trimmed,
-            options?.actionLabel,
+            displayPromptText,
+            resolvedActionLabel,
             activeDocument?.title
           );
           const chatTitle = isNewChat
@@ -1007,9 +1186,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             totalMessageCount: prior.length + 2,
             userMessage: {
               id: userMsgId,
-              text: trimmed,
-              actionLabel: options?.actionLabel,
-              hasImage: Boolean(pendingImage),
+              text: displayPromptText,
+              actionLabel: resolvedActionLabel,
+              hasImage: pendingImages.length > 0,
               seq: nextSeq,
             },
             modelMessage: {
@@ -1204,7 +1383,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       activeChatTitle,
       activeDocument,
       activeWorkspace?.name,
-      attachedImage,
+      attachedImages,
+      composerAction,
       folderNameMap,
       isStreaming,
       messages,
@@ -1496,9 +1676,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
             <span
               className="text-[10.5px] font-mono text-[#737373] sepia:text-[#6E5D4B] dark:text-[#71717A] shrink-0"
-              title="Server credit costs: Chat = 1, Deep reasoning = 3, Vision (image) = 5"
+              title="Server credit costs: Chat = 1, Deep reasoning = 3, Vision / Photo to note = 5 (+2 per extra photo, up to 5)"
             >
-              Chat 1 · Deep 3 · Img 5
+              Chat 1 · Deep 3 · Img 5 (+2)
             </span>
           </div>
 
@@ -1795,6 +1975,25 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isStreaming || isProcessingImages}
+                    onClick={() => openImagePicker('photoToNote')}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] hover:bg-[#FAFAFA] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#222631] border border-[var(--folio-accent)]/35 text-left flex items-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-lg bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] flex items-center justify-center shrink-0">
+                      <Camera className="w-4 h-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-semibold text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] truncate">
+                        Photo to note
+                      </span>
+                      <span className="block text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] truncate">
+                        Transcribe up to {maxImagesPerRequest} photos into Markdown + KaTeX
+                      </span>
+                    </span>
+                  </button>
+
                   {QUICK_CAPABILITIES.filter((cap) =>
                     cap.id === 'properties' ? activeDocument !== null : true
                   ).map((cap) => (
@@ -1806,6 +2005,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                         void sendPrompt(cap.prompt, {
                           actionLabel: cap.label,
                           preferredApply: cap.preferredApply,
+                          requestAction: 'chat',
+                          imagesOverride: [],
                         })
                       }
                       className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] hover:bg-[#FAFAFA] sepia:hover:bg-[#FFFBF2] dark:hover:bg-[#222631] border border-[#E5E5E2]/80 sepia:border-[#DFD5C1]/80 dark:border-[#262A35] text-left flex items-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
@@ -1829,25 +2030,48 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
             {messages.map((msg, idx) => {
               if (msg.role === 'user') {
+                const previews =
+                  msg.imagePreviewUrls && msg.imagePreviewUrls.length > 0
+                    ? msg.imagePreviewUrls
+                    : msg.imagePreviewUrl
+                      ? [msg.imagePreviewUrl]
+                      : [];
                 return (
                   <div key={msg.id} className="flex justify-end">
                     <div className="max-w-[88%] rounded-2xl rounded-br-md px-3.5 py-2.5 bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#262B37] text-white dark:text-[#F4F4F5] text-[13px] leading-relaxed space-y-1.5">
-                      {msg.imagePreviewUrl ? (
-                        <img
-                          src={msg.imagePreviewUrl}
-                          alt="Attached reference"
-                          className="max-h-36 rounded-lg object-cover border border-white/15"
-                        />
+                      {previews.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {previews.map((src, pIdx) => (
+                            <div key={pIdx} className="relative">
+                              <img
+                                src={src}
+                                alt={`Attached photo ${pIdx + 1}`}
+                                className={`rounded-lg object-cover border border-white/15 ${
+                                  previews.length === 1 ? 'max-h-36' : 'w-16 h-16'
+                                }`}
+                              />
+                              {previews.length > 1 && (
+                                <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-black/70 text-[10px] font-mono text-white leading-tight">
+                                  {pIdx + 1}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       ) : msg.hasImage ? (
                         <div className="flex items-center gap-1.5 text-[11px] opacity-80">
                           <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-                          <span>Image attached</span>
+                          <span>Photo attached</span>
                         </div>
                       ) : null}
 
                       {msg.actionLabel ? (
                         <div className="flex items-center gap-1.5 font-medium">
-                          <CornerDownRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                          {msg.requestAction === 'photoToNote' ? (
+                            <Camera className="w-3.5 h-3.5 opacity-80 shrink-0" />
+                          ) : (
+                            <CornerDownRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                          )}
                           <span>{msg.actionLabel}</span>
                         </div>
                       ) : (
@@ -1862,6 +2086,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               const isActivelyStreamingThis = isStreaming && isLastModel;
               const hasText = msg.text.trim().length > 0;
               const hasYamlProperties = Boolean(extractYamlFrontmatter(msg.text));
+              const unclearCount = hasText ? countUnclearMarkers(msg.text) : 0;
+              const activeUnclearIdx = unclearNavByMsgId[msg.id];
               const hadSelection = Boolean(
                 msg.selectionUsed?.text.trim() && msg.selectionUsed.docId === activeDocument?.id
               );
@@ -1872,23 +2098,51 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   className="rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1B1E26] border border-[#E5E5E2]/85 sepia:border-[#DFD5C1]/85 dark:border-[#262A35] p-3.5 space-y-2.5"
                 >
                   {hasText ? (
-                    <AiMarkdownMessage
-                      markdown={msg.text}
-                      inlinePlugins={inlinePlugins}
-                      blockPlugins={blockPlugins}
-                      canInsert={canModifyActiveNote && !isActivelyStreamingThis}
-                      onWikiLinkClick={(target) => void openWikiLink(target)}
-                      onInsertSnippet={(snippet) => handleInsertSnippetForMessage(msg, snippet)}
-                      onCopySnippet={(snippet) => {
-                        void navigator.clipboard?.writeText(snippet);
-                        showToast('Snippet copied');
+                    <div
+                      ref={(el) => {
+                        messageBodyRefs.current[msg.id] = el;
                       }}
-                    />
+                    >
+                      <AiMarkdownMessage
+                        markdown={msg.text}
+                        inlinePlugins={inlinePlugins}
+                        blockPlugins={blockPlugins}
+                        canInsert={canModifyActiveNote && !isActivelyStreamingThis}
+                        highlightUnclear={unclearCount > 0}
+                        onWikiLinkClick={(target) => void openWikiLink(target)}
+                        onInsertSnippet={(snippet) => handleInsertSnippetForMessage(msg, snippet)}
+                        onCopySnippet={(snippet) => {
+                          void navigator.clipboard?.writeText(snippet);
+                          showToast('Snippet copied');
+                        }}
+                      />
+                    </div>
                   ) : isActivelyStreamingThis ? (
                     <div className="flex items-center gap-2 text-xs text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] py-1">
                       <span>{msg.statusNotice || 'Working through your notes…'}</span>
                     </div>
                   ) : null}
+
+                  {!isActivelyStreamingThis && hasText && unclearCount > 0 && (
+                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-2.5 py-2 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate font-medium tabular-nums">
+                          {unclearCount} {unclearCount === 1 ? 'unclear item' : 'unclear items'} to review
+                          {typeof activeUnclearIdx === 'number'
+                            ? ` (${Math.min(activeUnclearIdx + 1, unclearCount)}/${unclearCount})`
+                            : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => jumpToNextUnclear(msg.id)}
+                        className="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-200 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      >
+                        Next [unclear]
+                      </button>
+                    </div>
+                  )}
 
                   {msg.error && (
                     <div className="rounded-xl bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900/50 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 space-y-1.5">
@@ -1898,11 +2152,16 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                           type="button"
                           onClick={() => {
                             const prevUser = messages[idx - 1];
-                            void sendPrompt(prevUser.text, {
-                              actionLabel: prevUser.actionLabel,
-                              preferredApply: msg.preferredApply,
-                              baseMessages: messages.slice(0, idx - 1),
-                            });
+                            void sendPrompt(
+                              prevUser.requestAction === 'photoToNote' ? '' : prevUser.text,
+                              {
+                                actionLabel: prevUser.actionLabel,
+                                preferredApply: msg.preferredApply,
+                                baseMessages: messages.slice(0, idx - 1),
+                                requestAction: prevUser.requestAction,
+                                imagesOverride: prevUser.retryImages ?? [],
+                              }
+                            );
                           }}
                           className="inline-flex items-center gap-1 font-medium underline underline-offset-2 cursor-pointer"
                         >
@@ -2050,15 +2309,16 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             <input
               ref={imageInputRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
               className="hidden"
-              onChange={handlePickImageFile}
+              onChange={(e) => void handlePickImageFiles(e)}
             />
 
             <div className="rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1C1F27] border border-[#D8D8D4] sepia:border-[#D4C7AE] dark:border-[#2D313D] focus-within:border-[var(--folio-accent)] focus-within:ring-2 focus-within:ring-[var(--folio-accent-soft)] transition-all overflow-hidden">
-              {/* Pinned Selection & Attached Image Context Strip inside Composer */}
-              {(pinnedSelection?.text.trim() || attachedImage) && (
-                <div className="px-3 pt-2.5 pb-1.5 border-b border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35] space-y-1.5">
+              {/* Pinned Selection & Attached Photos Context Strip inside Composer */}
+              {(pinnedSelection?.text.trim() || attachedImages.length > 0 || isProcessingImages) && (
+                <div className="px-3 pt-2.5 pb-2 border-b border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35] space-y-2">
                   {pinnedSelection?.text.trim() && (
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
@@ -2080,29 +2340,148 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     </div>
                   )}
 
-                  {attachedImage && (
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <img
-                          src={attachedImage.dataUrl}
-                          alt={attachedImage.name}
-                          className="w-8 h-8 rounded-lg object-cover border border-[#E5E5E2] dark:border-[#2D313D] shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium truncate">{attachedImage.name}</div>
-                          <div className="text-[10.5px] text-[#737373] dark:text-[#9CA3AF] tabular-nums">
-                            Vision · {usage?.actionCosts.vision ?? 5} credits
+                  {(attachedImages.length > 0 || isProcessingImages) && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div
+                            role="group"
+                            aria-label="Image mode"
+                            className="flex items-center p-0.5 rounded-lg bg-black/[0.045] sepia:bg-[#E7DEC9] dark:bg-white/[0.06]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setComposerAction('photoToNote')}
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                                composerAction === 'photoToNote'
+                                  ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#282C38] text-[var(--folio-accent-fg)] shadow-2xs'
+                                  : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]'
+                              }`}
+                            >
+                              Photo to note
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setComposerAction('chat')}
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                                composerAction === 'chat'
+                                  ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#282C38] text-[#111111] dark:text-white shadow-2xs'
+                                  : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]'
+                              }`}
+                            >
+                              Ask with image
+                            </button>
                           </div>
+                          <span className="text-[10.5px] font-mono text-[#737373] dark:text-[#9CA3AF] tabular-nums">
+                            {attachedImages.length}/{maxImagesPerRequest}
+                          </span>
                         </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAttachedImages([]);
+                            setComposerAction('chat');
+                          }}
+                          className="text-[11px] text-[#737373] hover:text-[#111111] dark:hover:text-white cursor-pointer shrink-0"
+                        >
+                          Clear
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setAttachedImage(null)}
-                        aria-label="Remove attached image"
-                        className="p-1 rounded-md text-[#737373] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+
+                      {isProcessingImages && (
+                        <div className="text-[11px] text-[#737373] dark:text-[#9CA3AF]">
+                          Optimizing photo(s)…
+                        </div>
+                      )}
+
+                      {attachedImages.length > 0 && (
+                        <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                          {attachedImages.map((img, i) => (
+                            <div
+                              key={img.id}
+                              draggable
+                              onDragStart={() => setDraggedImageIdx(i)}
+                              onDragOver={(ev) => {
+                                ev.preventDefault();
+                              }}
+                              onDrop={(ev) => {
+                                ev.preventDefault();
+                                if (draggedImageIdx !== null && draggedImageIdx !== i) {
+                                  moveAttachedImage(draggedImageIdx, i);
+                                }
+                                setDraggedImageIdx(null);
+                              }}
+                              onDragEnd={() => setDraggedImageIdx(null)}
+                              title={`${img.name} — drag to reorder`}
+                              className={`group relative w-14 h-14 rounded-lg border shrink-0 overflow-hidden bg-black/5 dark:bg-white/5 cursor-grab active:cursor-grabbing ${
+                                draggedImageIdx === i
+                                  ? 'opacity-50 border-[var(--folio-accent)]'
+                                  : 'border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#2D313D]'
+                              }`}
+                            >
+                              <img
+                                src={img.dataUrl}
+                                alt={`Photo ${i + 1}: ${img.name}`}
+                                className="w-full h-full object-cover pointer-events-none"
+                              />
+                              <span className="absolute top-0.5 left-0.5 px-1 rounded bg-black/75 text-[9.5px] font-mono text-white leading-tight">
+                                {i + 1}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => removeAttachedImage(img.id)}
+                                aria-label={`Remove photo ${i + 1}`}
+                                className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/75 hover:bg-rose-600 text-white flex items-center justify-center cursor-pointer"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                              {attachedImages.length > 1 && (
+                                <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-black/65 px-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                                  <button
+                                    type="button"
+                                    disabled={i === 0}
+                                    onClick={() => moveAttachedImage(i, i - 1)}
+                                    aria-label={`Move photo ${i + 1} earlier`}
+                                    className="p-0.5 text-white disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ChevronLeft className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={i === attachedImages.length - 1}
+                                    onClick={() => moveAttachedImage(i, i + 1)}
+                                    aria-label={`Move photo ${i + 1} later`}
+                                    className="p-0.5 text-white disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ChevronRight className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+
+                          {attachedImages.length < maxImagesPerRequest && (
+                            <button
+                              type="button"
+                              disabled={isStreaming || isProcessingImages}
+                              onClick={() => openImagePicker(composerAction)}
+                              aria-label="Add another photo"
+                              title={`Add another photo (${attachedImages.length}/${maxImagesPerRequest})`}
+                              className="w-14 h-14 rounded-lg border border-dashed border-[#D4D4D0] sepia:border-[#CFC1A7] dark:border-[#343946] hover:border-[var(--folio-accent)] text-[#737373] hover:text-[var(--folio-accent-fg)] flex flex-col items-center justify-center gap-0.5 shrink-0 transition-colors cursor-pointer"
+                            >
+                              <Plus className="w-4 h-4" />
+                              <span className="text-[9.5px] font-medium">Add</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {attachedImages.length > 1 && (
+                        <div className="text-[10.5px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
+                          Drag thumbnails to set transcription order (1 → {attachedImages.length}).
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2122,19 +2501,23 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      if (!isStreaming && promptInput.trim()) {
+                      const canSendPhotoOnly =
+                        composerAction === 'photoToNote' && attachedImages.length > 0;
+                      if (!isStreaming && !isProcessingImages && (promptInput.trim() || canSendPhotoOnly)) {
                         void sendPrompt(promptInput);
                       }
                     }
                   }}
                   placeholder={
-                    scope === 'selection' && pinnedSelection?.text.trim()
-                      ? 'Ask or edit the selected text…'
-                      : scope === 'workspace'
-                        ? `Ask across ${activeWorkspace?.name || 'workspace'}…`
-                        : activeDocument
-                          ? `Ask about "${activeDocument.title}"…`
-                          : 'Ask Nabla Assistant…'
+                    composerAction === 'photoToNote' && attachedImages.length > 0
+                      ? 'Optional note (or press Enter to transcribe photos)…'
+                      : scope === 'selection' && pinnedSelection?.text.trim()
+                        ? 'Ask or edit the selected text…'
+                        : scope === 'workspace'
+                          ? `Ask across ${activeWorkspace?.name || 'workspace'}…`
+                          : activeDocument
+                            ? `Ask about "${activeDocument.title}"…`
+                            : 'Ask Nabla Assistant…'
                   }
                   aria-label="Prompt Nabla Assistant"
                   className="w-full min-h-[44px] max-h-36 bg-transparent text-[13.5px] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#9A9A96] sepia:placeholder:text-[#8A7763] dark:placeholder:text-[#6B7280] resize-none focus:outline-none leading-[1.45]"
@@ -2201,15 +2584,32 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     {reasoning === 'deep' ? 'Deep' : 'Quick'}
                   </button>
 
-                  {/* Image Attachment for Vision Tier */}
+                  {/* Photo to Note Entry Button */}
                   <button
                     type="button"
-                    disabled={isStreaming}
-                    onClick={() => imageInputRef.current?.click()}
-                    aria-label="Attach image for vision analysis"
-                    title={`Attach image (${usage?.actionCosts.vision ?? 5} credits)`}
+                    disabled={isStreaming || isProcessingImages}
+                    onClick={() => openImagePicker('photoToNote')}
+                    aria-label="Photo to note"
+                    title={`Photo to note — transcribe up to ${maxImagesPerRequest} photos (${usage?.actionCosts.vision ?? 5} credits, +${additionalImageCost} per extra photo)`}
+                    className={`h-6 px-2 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
+                      composerAction === 'photoToNote' && attachedImages.length > 0
+                        ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)]'
+                        : 'bg-black/[0.045] sepia:bg-[#E7DEC9] dark:bg-white/[0.06] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white'
+                    }`}
+                  >
+                    <Camera className="w-3 h-3" />
+                    <span>Photo</span>
+                  </button>
+
+                  {/* General Image Attachment for Chat */}
+                  <button
+                    type="button"
+                    disabled={isStreaming || isProcessingImages}
+                    onClick={() => openImagePicker('chat')}
+                    aria-label="Attach image for vision chat"
+                    title={`Attach image for chat (${usage?.actionCosts.vision ?? 5} credits, +${additionalImageCost} per extra)`}
                     className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
-                      attachedImage
+                      composerAction === 'chat' && attachedImages.length > 0
                         ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)]'
                         : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
                     }`}
@@ -2270,9 +2670,22 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   ) : (
                     <button
                       type="submit"
-                      disabled={!promptInput.trim() || rateLimitRemainingSec > 0}
-                      aria-label="Send prompt"
-                      title="Send (Enter)"
+                      disabled={
+                        isProcessingImages ||
+                        rateLimitRemainingSec > 0 ||
+                        (!promptInput.trim() &&
+                          !(composerAction === 'photoToNote' && attachedImages.length > 0))
+                      }
+                      aria-label={
+                        composerAction === 'photoToNote' && attachedImages.length > 0
+                          ? 'Transcribe photo to note'
+                          : 'Send prompt'
+                      }
+                      title={
+                        composerAction === 'photoToNote' && attachedImages.length > 0
+                          ? 'Transcribe photo to note (Enter)'
+                          : 'Send (Enter)'
+                      }
                       className="w-9 h-9 rounded-full bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] disabled:opacity-35 disabled:pointer-events-none text-white flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer"
                     >
                       <ArrowUp className="w-4 h-4 stroke-[2.5]" />

@@ -11,6 +11,7 @@ export interface AiMarkdownMessageProps {
   inlinePlugins: ReturnType<typeof compileActivePlugins>['inlinePlugins'];
   blockPlugins: ReturnType<typeof compileActivePlugins>['blockPlugins'];
   canInsert: boolean;
+  highlightUnclear?: boolean;
   onWikiLinkClick: (target: string) => void;
   onInsertSnippet: (snippet: string) => void;
   onCopySnippet: (snippet: string) => void;
@@ -21,6 +22,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
   inlinePlugins,
   blockPlugins,
   canInsert,
+  highlightUnclear = false,
   onWikiLinkClick,
   onInsertSnippet,
   onCopySnippet,
@@ -82,9 +84,11 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
 
         if (block.type === 'code') {
           const tokenizedLines = tokenizeCodeLines(block.content, block.language);
+          const hasUnclearInCode = highlightUnclear && /\[unclear(?::[^\]]*)?\]/i.test(block.content);
           return (
             <div
               key={block.id}
+              data-unclear-marker={hasUnclearInCode ? 'true' : undefined}
               className="rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] overflow-hidden"
             >
               <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] text-[11px] font-mono text-[#737373] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
@@ -136,9 +140,11 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
 
         if (block.type === 'math-block') {
           const { html, error } = renderMathHtml(block.content, true);
+          const hasUnclearInMath = highlightUnclear && /\[unclear(?::[^\]]*)?\]/i.test(block.content);
           return (
             <div
               key={block.id}
+              data-unclear-marker={hasUnclearInMath ? 'true' : undefined}
               className="rounded-xl border border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] px-3 py-2.5 overflow-x-auto"
             >
               {html && !error ? (
@@ -175,6 +181,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                           text={h}
                           inlinePlugins={inlinePlugins}
                           onWikiLinkClick={onWikiLinkClick}
+                          highlightUnclear={highlightUnclear}
                         />
                       </th>
                     ))}
@@ -196,6 +203,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                             text={row[ci] || ''}
                             inlinePlugins={inlinePlugins}
                             onWikiLinkClick={onWikiLinkClick}
+                            highlightUnclear={highlightUnclear}
                           />
                         </td>
                       ))}
@@ -220,6 +228,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                 text={block.content}
                 inlinePlugins={inlinePlugins}
                 onWikiLinkClick={onWikiLinkClick}
+                highlightUnclear={highlightUnclear}
               />
             </div>
           );
@@ -247,6 +256,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                   text={block.content}
                   inlinePlugins={inlinePlugins}
                   onWikiLinkClick={onWikiLinkClick}
+                  highlightUnclear={highlightUnclear}
                 />
               </span>
             </div>
@@ -269,6 +279,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                   text={block.content}
                   inlinePlugins={inlinePlugins}
                   onWikiLinkClick={onWikiLinkClick}
+                  highlightUnclear={highlightUnclear}
                 />
               </span>
             </div>
@@ -290,6 +301,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                   text={block.content}
                   inlinePlugins={inlinePlugins}
                   onWikiLinkClick={onWikiLinkClick}
+                  highlightUnclear={highlightUnclear}
                 />
               </span>
             </div>
@@ -317,6 +329,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
                 text={block.content}
                 inlinePlugins={inlinePlugins}
                 onWikiLinkClick={onWikiLinkClick}
+                highlightUnclear={highlightUnclear}
               />
             </div>
           );
@@ -328,6 +341,7 @@ export const AiMarkdownMessage: React.FC<AiMarkdownMessageProps> = ({
               text={block.content}
               inlinePlugins={inlinePlugins}
               onWikiLinkClick={onWikiLinkClick}
+              highlightUnclear={highlightUnclear}
             />
           </p>
         );

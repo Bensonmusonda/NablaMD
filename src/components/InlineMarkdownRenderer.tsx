@@ -13,12 +13,13 @@ interface InlineRendererProps {
   text: string;
   inlinePlugins: CompiledPlugin[];
   onWikiLinkClick?: (target: string) => void;
+  highlightUnclear?: boolean;
 }
 
 interface MatchCandidate {
   index: number;
   length: number;
-  kind: 'plugin' | 'code' | 'image' | 'link' | 'bold' | 'italic' | 'strike';
+  kind: 'plugin' | 'code' | 'image' | 'link' | 'bold' | 'italic' | 'strike' | 'unclear';
   plugin?: SyntaxPlugin;
   groups: string[];
   fullMatch: string;
@@ -177,6 +178,7 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
   text,
   inlinePlugins,
   onWikiLinkClick,
+  highlightUnclear = false,
 }) => {
   if (!text) return null;
 
@@ -264,6 +266,19 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       });
     }
 
+    if (highlightUnclear) {
+      const unclearMatch = /\[unclear(?::[^\]]*)?\]/i.exec(remaining);
+      if (unclearMatch) {
+        consider({
+          index: unclearMatch.index,
+          length: unclearMatch[0].length,
+          kind: 'unclear',
+          groups: [unclearMatch[0]],
+          fullMatch: unclearMatch[0],
+        });
+      }
+    }
+
     // Active inline plugins
     for (const compiled of inlinePlugins) {
       compiled.regex.lastIndex = 0;
@@ -333,6 +348,7 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
             text={chosen.groups[0]}
             inlinePlugins={inlinePlugins}
             onWikiLinkClick={onWikiLinkClick}
+            highlightUnclear={highlightUnclear}
           />
         </strong>
       );
@@ -343,6 +359,7 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
             text={chosen.groups[0]}
             inlinePlugins={inlinePlugins}
             onWikiLinkClick={onWikiLinkClick}
+            highlightUnclear={highlightUnclear}
           />
         </em>
       );
@@ -351,6 +368,16 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
         <del key={key} className="line-through text-[#737373] sepia:text-[#8A7560] dark:text-[#71717A]">
           {chosen.groups[0]}
         </del>
+      );
+    } else if (chosen.kind === 'unclear') {
+      nodes.push(
+        <mark
+          key={key}
+          data-unclear-marker="true"
+          className="inline-block rounded px-1 py-0.5 font-mono text-[0.86em] font-medium bg-amber-500/20 text-amber-800 dark:bg-amber-400/20 dark:text-amber-300 border border-amber-500/35 transition-shadow"
+        >
+          {chosen.fullMatch}
+        </mark>
       );
     }
 
