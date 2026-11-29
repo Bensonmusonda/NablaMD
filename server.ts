@@ -381,6 +381,8 @@ async function startServer() {
   // Security headers via Helmet; CSP starts in report-only mode so violations can be audited first.
   app.use(
     helmet({
+      // Send origin on cross-origin requests so website-restricted Firebase web API keys accept auth calls.
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
       // Allow Firebase Google signInWithPopup to communicate with window.opener.
       crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
       // Do not block Google Fonts or Firebase subresources via COEP.
@@ -402,6 +404,8 @@ async function startServer() {
           baseUri: ["'self'"],
           formAction: ["'self'"],
           frameAncestors: ["'self'"],
+          // Ignored in report-only mode and otherwise adds browser console noise.
+          upgradeInsecureRequests: null,
         },
       },
     })

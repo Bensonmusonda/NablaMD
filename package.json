@@ -13,6 +13,7 @@
     "test:latex": "npx tsx --test src/lib/latexExport.test.ts",
     "test:versions": "npx tsx --test server/noteVersions.test.ts",
     "test:photo": "npx tsx --test server/photoToNote.test.ts",
+    "test:headers": "npx tsx --test server/securityHeaders.test.ts",
     "test:rules": "firebase emulators:exec --only firestore \"npx tsx --test firestore.rules.test.ts\""
   },
   "dependencies": {

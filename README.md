@@ -21,6 +21,7 @@ Per-plan quotas and feature flags live in `shared/plans.ts` (shared between clie
 npm run test:latex     # Markdown-to-LaTeX security & formatting tests
 npm run test:versions  # Server-side version cap, pinning, dedupe, concurrency & cascade delete tests
 npm run test:photo     # Photo-to-note action whitelist, magic-byte validation, cost, refund & [unclear] tests
+npm run test:headers   # Helmet Referrer-Policy & report-only CSP header checks
 ```
 
 ### Firestore Rules Tests (Requires Firestore Emulator)
@@ -45,7 +46,13 @@ Configure the Cloud Run service scaling settings in the Google Cloud Console:
 ### Proxy & Security Headers
 
 - `app.set('trust proxy', 1)` is enabled so client IPs are resolved accurately behind Cloud Run's load balancer.
-- `helmet` is active with `Content-Security-Policy-Report-Only` so you can audit browser violation reports before switching `reportOnly: false`.
+- `helmet` sets `referrerPolicy: { policy: 'strict-origin-when-cross-origin' }` (overriding Helmet's `no-referrer` default) so cross-origin requests from the browser to Google / Firebase APIs still send the page origin—required when the Firebase web API key is HTTP-referrer-restricted (otherwise sign-in fails with `auth/requests-from-referer-...-are-blocked`).
+- `helmet` is active with `Content-Security-Policy-Report-Only` (with `upgradeInsecureRequests: null`, since browsers ignore that directive in report-only mode and log console warnings) so you can audit violation reports before switching `reportOnly: false`.
+- Quick live header check against any local or deployed instance:
+  ```bash
+  curl -sI https://<your-domain>/ | grep -iE '^(referrer-policy|content-security-policy-report-only):'
+  ```
+  Confirm `referrer-policy: strict-origin-when-cross-origin` is present and `upgrade-insecure-requests` is absent from `content-security-policy-report-only`.
 
 ### Firestore IAM Permissions (Least Privilege)
 
