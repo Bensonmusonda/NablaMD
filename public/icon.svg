@@ -1,14 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <style>
+    .nabla-amber { fill: #B45309; }
     .nabla-mark { fill: #0A0A0A; }
     @media (prefers-color-scheme: dark) {
+      .nabla-amber { fill: #D97706; }
       .nabla-mark { fill: #FFFFFF; }
     }
   </style>
   <path
+    class="nabla-amber"
+    fill-rule="evenodd"
+    clip-rule="evenodd"
+    d="M114 98H424L269 434L114 98ZM187.67 124L285.52 336.12L383.37 124H187.67Z"
+  />
+  <path
     class="nabla-mark"
     fill-rule="evenodd"
     clip-rule="evenodd"
-    d="M101 94H411L256 430L101 94ZM174.67 120L272.52 332.12L370.37 120H174.67Z"
+    d="M88 78H398L243 414L88 78ZM161.67 104L259.52 316.12L357.37 104H161.67Z"
   />
 </svg>

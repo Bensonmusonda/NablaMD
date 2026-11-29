@@ -11,11 +11,17 @@ interface NablaIconProps {
 export const NablaIcon: React.FC<NablaIconProps> = ({ className = 'h-[21px] w-auto' }) => (
   <svg
     aria-hidden="true"
-    viewBox="0 0 310 336"
+    viewBox="0 0 336 356"
     fill="none"
     className={`shrink-0 text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] ${className}`}
     xmlns="http://www.w3.org/2000/svg"
   >
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M26 20H336L181 356L26 20ZM99.67 46L197.52 258.12L295.37 46H99.67Z"
+      className="fill-[#B45309] sepia:fill-[#9A4A0C] dark:fill-[#D97706]"
+    />
     <path
       fillRule="evenodd"
       clipRule="evenodd"
