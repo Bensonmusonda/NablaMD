@@ -14,6 +14,8 @@
     "test:versions": "npx tsx --test server/noteVersions.test.ts",
     "test:photo": "npx tsx --test server/photoToNote.test.ts",
     "test:headers": "npx tsx --test server/securityHeaders.test.ts",
+    "test:shares": "npx tsx --test server/shares.test.ts",
+    "test:xss": "npx tsx --test src/components/SharedMarkdownRenderer.test.tsx",
     "test:rules": "firebase emulators:exec --only firestore \"npx tsx --test firestore.rules.test.ts\""
   },
   "dependencies": {

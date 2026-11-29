@@ -6,6 +6,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Server-only public share snapshots (read/written exclusively via Firebase Admin SDK)
+    match /shares/{shareHash} {
+      allow read, write: if false;
+    }
+
     // --- Primitive Helpers ---
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');

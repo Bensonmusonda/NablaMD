@@ -47,6 +47,8 @@ export interface LiveMarkdownEditorProps {
   syncStatus: SyncStatus;
   isCloudSignedIn: boolean;
   showNoteMeta: boolean;
+  showShareButton?: boolean;
+  onOpenShare?: () => void;
   onToggleNoteMeta: () => void;
   onChangeContent: (docId: string, content: string) => void;
   onRenameTitle: (docId: string, title: string) => void;

@@ -654,3 +654,96 @@ describe('Firestore Security Rules — Document Versions (Server-Only Writes)', 
     );
   });
 });
+
+describe('Firestore Security Rules — Public Share Snapshots (Server-Only)', () => {
+  const shareHash = 'c'.repeat(64);
+
+  async function seedShare(ownerUid: string, docId: string, hash: string) {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      await setDoc(doc(adminDb, `shares/${hash}`), {
+        ownerUid,
+        docId,
+        title: 'Shared Physics Snapshot',
+        content: '# Maxwell\n$$\\nabla \\cdot E = \\frac{\\rho}{\\varepsilon_0}$$',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+        expiresAtMs: null,
+        expiresAt: null,
+        revoked: false,
+      });
+    });
+  }
+
+  it('1. Unauthenticated client cannot read, list, create, update, or delete shares/{hash}', async () => {
+    await seedShare('userA', 'doc1', shareHash);
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+
+    await assertFails(getDoc(doc(anonDb, `shares/${shareHash}`)));
+    await assertFails(getDocs(collection(anonDb, 'shares')));
+    await assertFails(
+      setDoc(doc(anonDb, `shares/${'d'.repeat(64)}`), {
+        ownerUid: 'userA',
+        docId: 'doc1',
+        title: 'Spoofed',
+        content: 'Injected',
+        revoked: false,
+      })
+    );
+    await assertFails(updateDoc(doc(anonDb, `shares/${shareHash}`), { revoked: true }));
+    await assertFails(deleteDoc(doc(anonDb, `shares/${shareHash}`)));
+  });
+
+  it('2. Verified owner (userA) cannot read, list, create, update, or delete their own shares/{hash} directly', async () => {
+    await seedShare('userA', 'doc1', shareHash);
+    const userADb = verifiedContext('userA').firestore();
+
+    await assertFails(getDoc(doc(userADb, `shares/${shareHash}`)));
+    await assertFails(
+      getDocs(query(collection(userADb, 'shares'), where('ownerUid', '==', 'userA')))
+    );
+    await assertFails(
+      setDoc(doc(userADb, `shares/${'e'.repeat(64)}`), {
+        ownerUid: 'userA',
+        docId: 'doc1',
+        title: 'Direct write',
+        content: 'Bypassing server',
+        revoked: false,
+      })
+    );
+    await assertFails(
+      updateDoc(doc(userADb, `shares/${shareHash}`), {
+        title: 'Tampered',
+      })
+    );
+    await assertFails(deleteDoc(doc(userADb, `shares/${shareHash}`)));
+  });
+
+  it('3. Another verified user (userB) cannot read, list, create, update, or delete shares/{hash} or userA notes', async () => {
+    await seedShare('userA', 'doc1', shareHash);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      await setDoc(doc(adminDb, 'users/userA/documents/doc1'), {
+        id: 'doc1',
+        ownerId: 'userA',
+        workspaceId: 'ws1',
+        folderId: '',
+        title: 'Private Note',
+        content: 'Secret content',
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+    });
+
+    const userBDb = verifiedContext('userB').firestore();
+
+    await assertFails(getDoc(doc(userBDb, `shares/${shareHash}`)));
+    await assertFails(getDocs(collection(userBDb, 'shares')));
+    await assertFails(updateDoc(doc(userBDb, `shares/${shareHash}`), { revoked: true }));
+    await assertFails(deleteDoc(doc(userBDb, `shares/${shareHash}`)));
+    await assertFails(getDoc(doc(userBDb, 'users/userA/documents/doc1')));
+    await assertFails(getDocs(collection(userBDb, 'users/userA/documents')));
+  });
+});

@@ -48,6 +48,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       syncStatus,
       isCloudSignedIn,
       showNoteMeta,
+      showShareButton,
+      onOpenShare,
       onToggleNoteMeta,
       onChangeContent,
       onRenameTitle,
@@ -842,6 +844,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
           activeTitle={activeDoc.title}
           editorMode={editorMode}
           showNoteMeta={showNoteMeta}
+          showShareButton={showShareButton}
+          onOpenShare={onOpenShare}
           wordCount={wordCount}
           readMinutes={readMinutes}
           syncLabel={syncLabel}

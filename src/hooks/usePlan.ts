@@ -29,12 +29,14 @@ export interface MeResponse {
   plan: PlanId;
   limits: PlanLimits;
   aiUsage: MeAiUsage | null;
+  sharesEnabled: boolean;
 }
 
 export interface UsePlanResult {
   plan: PlanId;
   limits: Readonly<PlanLimits>;
   aiUsage: MeAiUsage | null;
+  sharesEnabled: boolean;
   loading: boolean;
   loaded: boolean;
   error: string | null;
@@ -48,6 +50,7 @@ interface PlanCacheState {
   plan: PlanId;
   limits: Readonly<PlanLimits>;
   aiUsage: MeAiUsage | null;
+  sharesEnabled: boolean;
   loaded: boolean;
   loading: boolean;
   error: string | null;
@@ -58,6 +61,7 @@ const DEFAULT_STATE: PlanCacheState = {
   plan: DEFAULT_PLAN,
   limits: getPlanLimits(DEFAULT_PLAN),
   aiUsage: null,
+  sharesEnabled: false,
   loaded: false,
   loading: false,
   error: null,
@@ -96,6 +100,7 @@ async function loadMeForUser(
     plan: cacheState.uid === uid ? cacheState.plan : DEFAULT_PLAN,
     limits: cacheState.uid === uid ? cacheState.limits : getPlanLimits(DEFAULT_PLAN),
     aiUsage: cacheState.uid === uid ? cacheState.aiUsage : null,
+    sharesEnabled: cacheState.uid === uid ? cacheState.sharesEnabled : false,
     loaded: cacheState.uid === uid ? cacheState.loaded : false,
     loading: true,
     error: null,
@@ -129,6 +134,7 @@ async function loadMeForUser(
           plan: DEFAULT_PLAN,
           limits: getPlanLimits(DEFAULT_PLAN),
           aiUsage: null,
+          sharesEnabled: false,
           loaded: true,
           loading: false,
           error: message,
@@ -146,6 +152,7 @@ async function loadMeForUser(
         plan: resolvedPlan,
         limits: resolvedLimits,
         aiUsage: data.aiUsage ?? null,
+        sharesEnabled: data.sharesEnabled === true,
         loaded: true,
         loading: false,
         error: null,
@@ -158,6 +165,7 @@ async function loadMeForUser(
         plan: DEFAULT_PLAN,
         limits: getPlanLimits(DEFAULT_PLAN),
         aiUsage: null,
+        sharesEnabled: false,
         loaded: true,
         loading: false,
         error: 'Unable to load account plan right now.',
@@ -227,6 +235,7 @@ export function usePlan(): UsePlanResult {
     plan: activeState.plan,
     limits: activeState.limits,
     aiUsage: activeState.aiUsage,
+    sharesEnabled: activeState.sharesEnabled,
     loading: activeState.loading,
     loaded: activeState.loaded,
     error: activeState.error,

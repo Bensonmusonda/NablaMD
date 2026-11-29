@@ -307,6 +307,9 @@ export function renderMathHtml(
       displayMode,
       throwOnError: true,
       strict: 'ignore',
+      trust: false,
+      maxExpand: 200,
+      maxSize: 20,
       output: 'htmlAndMathml',
     });
   } catch (err) {
@@ -319,6 +322,9 @@ export function renderMathHtml(
       displayMode,
       throwOnError: false,
       strict: 'ignore',
+      trust: false,
+      maxExpand: 200,
+      maxSize: 20,
       output: 'htmlAndMathml',
     });
     return { html, error };

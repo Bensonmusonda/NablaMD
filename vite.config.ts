@@ -22,7 +22,14 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/__')) return;
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/__') ||
+    url.pathname === '/s' ||
+    url.pathname.startsWith('/s/')
+  ) {
+    return;
+  }
 
   // Network-first handler so dev edits are always fresh while satisfying PWA installability.
   if (req.mode === 'navigate') {
@@ -54,11 +61,15 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/__/, /^\/api\//],
+          navigateFallbackDenylist: [/^\/__/, /^\/api\//, /^\/s(?:\/|$)/],
           cleanupOutdatedCaches: true,
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^\/s(?:\/|$)/i,
               handler: 'NetworkOnly',
             },
             {

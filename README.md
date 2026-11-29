@@ -10,6 +10,8 @@ Copy `.env.example` and configure secrets in your runtime environment:
 - `GEMINI_MODEL_ID` (optional): Overrides the default Gemini model configured in `server/aiLimits.ts`.
 - `ALLOWED_ORIGINS` (optional): Comma-separated list of extra origins allowed on `/api/*` (for example, native app WebView origins). Defaults to same-origin only when unset.
 - `S3_*` (optional): Backblaze B2 / S3-compatible media storage credentials for note image uploads.
+- `SHARES_ENABLED` (optional, default **off**): Set to `true` (or `1`) to enable Stage 4 public read-only share links. When unset or false, all share endpoints return `404` and the Share UI is hidden.
+- `VITE_SHARE_REPORT_EMAIL` (optional): Abuse-report `mailto:` address shown on `/s/:token` pages (defaults to `report@nablamd.app`).
 
 Per-plan quotas and feature flags live in `shared/plans.ts` (shared between client and server). Server-wide operational limits (per-minute rate limits, action credit costs, payload sizes, timeouts, context caps, and IP rate limits) live in `server/aiLimits.ts`.
 
@@ -21,7 +23,9 @@ Per-plan quotas and feature flags live in `shared/plans.ts` (shared between clie
 npm run test:latex     # Markdown-to-LaTeX security & formatting tests
 npm run test:versions  # Server-side version cap, pinning, dedupe, concurrency & cascade delete tests
 npm run test:photo     # Photo-to-note action whitelist, magic-byte validation, cost, refund & [unclear] tests
-npm run test:headers   # Helmet Referrer-Policy & report-only CSP header checks
+npm run test:headers   # Helmet Referrer-Policy, /s/* no-referrer/no-store/noindex & report-only CSP checks
+npm run test:shares    # Public share link token entropy, Pro gating, concurrency, generic 404, cascade & rate limits
+npm run test:xss       # SharedMarkdownRenderer XSS payload, KaTeX trust:false & non-clickable link checks
 ```
 
 ### Firestore Rules Tests (Requires Firestore Emulator)
@@ -32,7 +36,7 @@ Requires Java (JRE 11+) and the Firebase CLI (`firebase`) to launch the local Fi
 npm run test:rules
 ```
 
-This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md`, the `aiChats` / `messages` rules suite, server-only `entitlements` / `usage` / `usageGlobal` default-deny checks, and `users/{uid}/documents/{docId}/versions/{versionId}` read-only owner / server-only write checks in `firestore.rules.test.ts` against `firestore.rules`.
+This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md`, the `aiChats` / `messages` rules suite, server-only `entitlements` / `usage` / `usageGlobal` / `shares` default-deny checks, and `users/{uid}/documents/{docId}/versions/{versionId}` read-only owner / server-only write checks in `firestore.rules.test.ts` against `firestore.rules`.
 
 ## Deployment Notes
 
@@ -51,19 +55,20 @@ Configure the Cloud Run service scaling settings in the Google Cloud Console:
 - Quick live header check against any local or deployed instance:
   ```bash
   curl -sI https://<your-domain>/ | grep -iE '^(referrer-policy|content-security-policy-report-only):'
+  curl -sI https://<your-domain>/s/example-token | grep -iE '^(referrer-policy|cache-control|x-robots-tag):'
   ```
-  Confirm `referrer-policy: strict-origin-when-cross-origin` is present and `upgrade-insecure-requests` is absent from `content-security-policy-report-only`.
+  Confirm `/` carries `referrer-policy: strict-origin-when-cross-origin` (with `upgrade-insecure-requests` absent from report-only CSP) and `/s/*` + `/api/public/shares/*` carry `referrer-policy: no-referrer`, `cache-control: no-store`, and `x-robots-tag: noindex, nofollow`.
 
 ### Firestore IAM Permissions (Least Privilege)
 
-Server-side entitlement lookups read `entitlements/{uid}`, AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}`, and version history manages `users/{uid}/documents/{docId}/versions/{versionId}` and cascade deletes in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps `entitlements`, `usage`, and `usageGlobal` denied to clients and restricts `versions` to owner reads only.
+Server-side entitlement lookups read `entitlements/{uid}`, AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}`, version history manages `users/{uid}/documents/{docId}/versions/{versionId}`, and public share links manage server-only `shares/{hash}` in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps `entitlements`, `usage`, `usageGlobal`, and `shares` denied to clients and restricts `versions` to owner reads only.
 
 Grant **only `roles/datastore.user` (Cloud Datastore User)** — no broader role — on Google Cloud project `gen-lang-client-0962604343` to:
 
 1. **AI Studio preview service account:** `ais-sandbox@ais-europe-west2-b7546ad528ad4.iam.gserviceaccount.com`
-   - Required so the AI Studio preview backend can read `entitlements/{uid}` and run server-side Firestore transactions (`GET /api/me`, `GET /api/ai/usage`, `POST /api/ai/chat`, `POST /api/media/upload`, and `/api/notes/:docId/versions`).
+   - Required so the AI Studio preview backend can read `entitlements/{uid}` and run server-side Firestore transactions (`GET /api/me`, `GET /api/ai/usage`, `POST /api/ai/chat`, `POST /api/media/upload`, `/api/notes/:docId/versions`, and `/api/shares`).
 2. **Cloud Run runtime service account** (the service account configured on your deployed Cloud Run revision in `gen-lang-client-0962604343`)
-   - Required so the deployed production service can read `entitlements/{uid}` and update `usage` / `usageGlobal` / note `versions` in Firestore via Application Default Credentials.
+   - Required so the deployed production service can read `entitlements/{uid}` and update `usage` / `usageGlobal` / note `versions` / `shares` in Firestore via Application Default Credentials.
 
 ## Design Decisions
 
@@ -92,4 +97,12 @@ Grant **only `roles/datastore.user` (Cloud Datastore User)** — no broader role
 - **Multi-image validation before spending credits**: Up to 5 ordered images (`images[]`) are accepted per request, labelled `Image 1 of N` through `Image N of N` in exact user order. Every image is verified by decoded magic bytes (`image/png`, `image/jpeg`, `image/webp` only—ignoring declared MIME type and rejecting GIF/SVG/renamed text files), per-image size (`<= 4 MiB`), and combined decoded size (`<= 5 MiB`, safely under the `8mb` JSON body cap). Any single invalid image rejects the whole request with `400` before rate-limit tokens or credits are touched.
 - **Plan gating & credit pricing**: Available on both Free and Pro plans, governed by the existing server-enforced monthly `aiCredits` pool (`free: 50`, `pro: 500`) using `5 + 2 * (N - 1)` credits (`1→5, 2→7, 3→9, 4→11, 5→13`). Credits are reserved before calling Gemini and refunded only on upstream error, timeout, or empty output while the client remains connected (never refunded on client abort).
 - **Transcription safeguards & review UX**: The server system instruction requires faithful Markdown + KaTeX (`$...$` / `$$...$$`), explicit `[unclear]` / `[unclear: best guess?]` markers for illegible text, and a data-only prompt-injection rule treating all text inside images strictly as content to transcribe rather than instructions. The browser downscales photos to max `1600px` JPEG (`src/lib/imageDownscale.ts`), supports drag-to-reorder thumbnails, shows a visible `[unclear]` count with a one-click `Next [unclear]` jump button, feeds into all existing apply modes, and automatically passes through `src/lib/latexExport.ts`'s `sanitizeLatexMath` on `.tex` export. Run unit tests via `npm run test:photo`.
+
+### Stage 4 — Public Read-Only Share Links
+
+- **Kill switch (`SHARES_ENABLED`)**: Defaults to **off** when unset. When off, `/api/shares*` and `/api/public/shares/:token` return `404` and the Share button in the note header is hidden.
+- **Static snapshots & one-time 128-bit tokens (`server/shares.ts`)**: Creating a share link (`POST /api/shares`) snapshots the note's `title` and `content` (respecting the 250k char cap) from Firestore inside a transaction enforcing `getLimit(plan, 'shareLinks')` (`free: 0` → HTTP `403`, `pro: 20` → HTTP `409` when full). Tokens are 128 bits (`crypto.randomBytes(16).toString('base64url')`), returned once in `/s/<token>`, and stored only by their SHA-256 hex digest in server-only `shares/{hash}` (`firestore.rules` denies all client access). Later note edits never leak until the owner clicks **Update shared copy** (`POST /api/shares/:id/refresh`). Deleting a note via `DELETE /api/notes/:docId` revokes and deletes its share links even when `SHARES_ENABLED` is off.
+- **Privacy & non-enumeration**: Invalid, unknown, revoked, expired, and kill-switched lookups to `GET /api/public/shares/:token` all return the exact same `404 { "error": "Shared note not found." }`. Success returns strictly `{ title, content }`. Both `/s/*` and `/api/public/shares/*` override the global `Referrer-Policy` to `no-referrer` and set `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `src/main.tsx` isolates `/s/*` so Firebase and the PWA service worker never load on shared pages, and server error handlers redact `/s/:token` and `/api/public/shares/:token`.
+- **Conservative XSS-hardened renderer (`src/components/SharedMarkdownRenderer.tsx`)**: Raw HTML is escaped as React text nodes (zero `dangerouslySetInnerHTML` on user text), KaTeX runs with `trust: false, maxExpand: 200, maxSize: 20` plus output validation, images render as `[image not included]`, wiki-links render as plain text, and Markdown links render as **non-clickable plain text** (`label (url)` only for `http:`/`https:`/`mailto:`, dropping `javascript:`/`data:`/`file:`). Run unit tests via `npm run test:shares` and `npm run test:xss`.
+
 

@@ -50,6 +50,29 @@ import {
   VersionNotFoundError,
   VersionValidationError,
 } from './server/noteVersions.ts';
+import {
+  consumeShareRateToken,
+  createFirestoreShareStore,
+  createShareLink,
+  getPublicShareByToken,
+  isSharesEnabled,
+  listUserShares,
+  parseCreateShareBody,
+  PUBLIC_SHARE_NOT_FOUND_MESSAGE,
+  PublicShareNotFoundError,
+  redactShareTokens,
+  refreshShareLink,
+  revokeAndDeleteSharesForNote,
+  revokeShareLink,
+  SAFE_SHARE_ID_RE,
+  sanitizeErrorForLogs,
+  ShareLimitReachedError,
+  ShareNotFoundError,
+  ShareNoteNotFoundError,
+  ShareProRequiredError,
+  ShareStateConflictError,
+  ShareValidationError,
+} from './server/shares.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -411,6 +434,31 @@ async function startServer() {
     })
   );
 
+  // Strict privacy & anti-indexing headers for public share pages (/s/*) and the public share API.
+  // Overrides the global Referrer-Policy (strict-origin-when-cross-origin) to no-referrer so the
+  // capability token in /s/:token is never leaked via Referer to any third party, and re-asserts
+  // Cache-Control: no-store at writeHead time so Vite/static middleware cannot overwrite it.
+  app.use((req, res, next) => {
+    if (
+      req.path === '/s' ||
+      req.path.startsWith('/s/') ||
+      req.path.startsWith('/api/public/shares')
+    ) {
+      const applySharePrivacyHeaders = () => {
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      };
+      applySharePrivacyHeaders();
+      const origWriteHead = res.writeHead.bind(res);
+      res.writeHead = ((...args: Parameters<typeof res.writeHead>) => {
+        applySharePrivacyHeaders();
+        return origWriteHead(...args);
+      }) as typeof res.writeHead;
+    }
+    next();
+  });
+
   // Strict same-origin guard and IP-keyed rate limits on all /api/* routes.
   const apiDefaultLimiter = rateLimit({
     windowMs: AI_LIMITS_CONFIG.ipRateLimits.windowMs,
@@ -442,6 +490,22 @@ async function startServer() {
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { error: 'Too many version history requests. Please wait a minute and try again.' },
+  });
+
+  const sharesWriteLimiter = rateLimit({
+    windowMs: AI_LIMITS_CONFIG.ipRateLimits.windowMs,
+    limit: AI_LIMITS_CONFIG.ipRateLimits.sharesWriteMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many share link requests. Please wait a minute and try again.' },
+  });
+
+  const publicShareReadLimiter = rateLimit({
+    windowMs: AI_LIMITS_CONFIG.ipRateLimits.windowMs,
+    limit: AI_LIMITS_CONFIG.ipRateLimits.publicShareReadMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many requests from this IP. Please slow down and try again shortly.' },
   });
 
   app.use('/api', enforceAllowedOriginApi, apiDefaultLimiter);
@@ -494,7 +558,7 @@ async function startServer() {
       const plan = await getUserPlan(user.uid);
       const limits = getPlanLimits(plan);
       const aiUsage = await getUserUsageSummary(user.uid, plan);
-      res.json({ plan, limits, aiUsage });
+      res.json({ plan, limits, aiUsage, sharesEnabled: isSharesEnabled() });
     } catch (err) {
       if (isFirestorePermissionError(err)) {
         console.error('Account plan Firestore permission error:', err);
@@ -973,7 +1037,12 @@ async function startServer() {
 
       const store = createFirestoreVersionStore();
       const result = await deleteNoteCascade(store, { uid: user.uid, docId });
-      res.json({ ok: true, deletedDocId: docId, ...result });
+      // Always revoke and delete any share links for the deleted note, even if SHARES_ENABLED is off.
+      const deletedShares = await revokeAndDeleteSharesForNote(createFirestoreShareStore(), {
+        uid: user.uid,
+        docId,
+      });
+      res.json({ ok: true, deletedDocId: docId, ...result, deletedShares });
     } catch (err) {
       if (err instanceof VersionValidationError) {
         res.status(400).json({ error: err.message });
@@ -988,8 +1057,267 @@ async function startServer() {
         res.status(503).json({ error: 'Unable to delete note right now.' });
         return;
       }
-      console.error('Failed to cascade-delete note:', err);
+      console.error('Failed to cascade-delete note:', sanitizeErrorForLogs(err));
       res.status(500).json({ error: 'Unable to delete note right now.' });
+    }
+  });
+
+  // --- Authenticated, Pro-Gated Public Share Link Management Endpoints ---
+  app.get('/api/shares', async (req, res) => {
+    if (!isSharesEnabled()) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to manage share links.' });
+        return;
+      }
+
+      const rawDocId = typeof req.query.docId === 'string' ? req.query.docId.trim() : undefined;
+      const docId = rawDocId && rawDocId.length > 0 ? rawDocId : undefined;
+      const result = await listUserShares(createFirestoreShareStore(), {
+        uid: user.uid,
+        docId,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof ShareValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Share list Firestore permission error:', sanitizeErrorForLogs(err));
+        res.status(503).json({ error: 'Share links are temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to list share links:', sanitizeErrorForLogs(err));
+      res.status(500).json({ error: 'Unable to load share links right now.' });
+    }
+  });
+
+  app.post('/api/shares', sharesWriteLimiter, async (req, res) => {
+    if (!isSharesEnabled()) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to create share links.' });
+        return;
+      }
+
+      const parsed = parseCreateShareBody(req.body);
+
+      const rateCheck = consumeShareRateToken(user.uid);
+      if (!rateCheck.allowed) {
+        res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many share link requests. Please wait ${rateCheck.retryAfterSeconds}s before trying again.`,
+          retryAfterSeconds: rateCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const created = await createShareLink(createFirestoreShareStore(), {
+        uid: user.uid,
+        docId: parsed.docId,
+        expiryDays: parsed.expiryDays,
+      });
+
+      // Return the raw URL once; never log created.url or created.token.
+      res.status(201).json({
+        ok: true,
+        share: created.share,
+        url: created.url,
+        activeCount: created.activeCount,
+        limit: created.limit,
+        plan: created.plan,
+      });
+    } catch (err) {
+      if (err instanceof ShareValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ShareProRequiredError) {
+        res.status(403).json({
+          error: err.message,
+          code: err.code,
+          plan: err.plan,
+          limit: err.limit,
+        });
+        return;
+      }
+      if (err instanceof ShareNoteNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ShareLimitReachedError) {
+        res.status(409).json({
+          error: err.message,
+          code: err.code,
+          plan: err.plan,
+          limit: err.limit,
+          activeCount: err.activeCount,
+        });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Share create Firestore permission error:', sanitizeErrorForLogs(err));
+        res.status(503).json({ error: 'Share links are temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to create share link:', sanitizeErrorForLogs(err));
+      res.status(500).json({ error: 'Unable to create share link right now.' });
+    }
+  });
+
+  app.post('/api/shares/:id/refresh', sharesWriteLimiter, async (req, res) => {
+    if (!isSharesEnabled()) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to update share links.' });
+        return;
+      }
+
+      const shareId = (req.params.id || '').trim();
+      if (!SAFE_SHARE_ID_RE.test(shareId)) {
+        res.status(400).json({ error: 'Invalid share identifier.' });
+        return;
+      }
+
+      const rateCheck = consumeShareRateToken(user.uid);
+      if (!rateCheck.allowed) {
+        res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many share link requests. Please wait ${rateCheck.retryAfterSeconds}s before trying again.`,
+          retryAfterSeconds: rateCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const refreshed = await refreshShareLink(createFirestoreShareStore(), {
+        uid: user.uid,
+        shareId,
+      });
+
+      res.json({ ok: true, ...refreshed });
+    } catch (err) {
+      if (err instanceof ShareValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ShareNotFoundError || err instanceof ShareNoteNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ShareStateConflictError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Share refresh Firestore permission error:', sanitizeErrorForLogs(err));
+        res.status(503).json({ error: 'Share links are temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to refresh share link:', sanitizeErrorForLogs(err));
+      res.status(500).json({ error: 'Unable to update shared copy right now.' });
+    }
+  });
+
+  app.delete('/api/shares/:id', sharesWriteLimiter, async (req, res) => {
+    if (!isSharesEnabled()) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+
+    try {
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
+      if (!user || user.emailVerified !== true) {
+        res.status(401).json({ error: 'Verified account required to revoke share links.' });
+        return;
+      }
+
+      const shareId = (req.params.id || '').trim();
+      if (!SAFE_SHARE_ID_RE.test(shareId)) {
+        res.status(400).json({ error: 'Invalid share identifier.' });
+        return;
+      }
+
+      const rateCheck = consumeShareRateToken(user.uid);
+      if (!rateCheck.allowed) {
+        res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many share link requests. Please wait ${rateCheck.retryAfterSeconds}s before trying again.`,
+          retryAfterSeconds: rateCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const revoked = await revokeShareLink(createFirestoreShareStore(), {
+        uid: user.uid,
+        shareId,
+      });
+
+      res.json({ ok: true, ...revoked });
+    } catch (err) {
+      if (err instanceof ShareValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ShareNotFoundError) {
+        res.status(404).json({ error: err.message });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Share revoke Firestore permission error:', sanitizeErrorForLogs(err));
+        res.status(503).json({ error: 'Share links are temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to revoke share link:', sanitizeErrorForLogs(err));
+      res.status(500).json({ error: 'Unable to revoke share link right now.' });
+    }
+  });
+
+  // --- Unauthenticated Public Share Lookup (strictly IP rate-limited, generic 404 on all failures) ---
+  app.get('/api/public/shares/:token', publicShareReadLimiter, async (req, res) => {
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+
+    const sharesEnabled = isSharesEnabled();
+    if (!sharesEnabled) {
+      res.status(404).json({ error: PUBLIC_SHARE_NOT_FOUND_MESSAGE });
+      return;
+    }
+
+    try {
+      const payload = await getPublicShareByToken(createFirestoreShareStore(), {
+        token: typeof req.params.token === 'string' ? req.params.token : '',
+        sharesEnabled,
+      });
+      res.status(200).json({ title: payload.title, content: payload.content });
+    } catch (err) {
+      if (err instanceof PublicShareNotFoundError) {
+        res.status(404).json({ error: PUBLIC_SHARE_NOT_FOUND_MESSAGE });
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        console.error('Public share Firestore permission error:', sanitizeErrorForLogs(err));
+        res.status(503).json({ error: 'Shared notes are temporarily unavailable.' });
+        return;
+      }
+      console.error('Failed to load public share:', sanitizeErrorForLogs(err));
+      res.status(500).json({ error: 'Unable to load shared note right now.' });
     }
   });
 
@@ -1341,8 +1669,18 @@ async function startServer() {
         return;
       }
       if (req.path.startsWith('/api')) {
-        console.error('Unhandled API error:', err);
+        const safePath = redactShareTokens(req.originalUrl || req.path);
+        console.error('Unhandled API error:', { path: safePath, ...sanitizeErrorForLogs(err) });
         res.status(500).json({ error: 'Internal server error.' });
+        return;
+      }
+      if (req.path === '/s' || req.path.startsWith('/s/')) {
+        const safePath = redactShareTokens(req.originalUrl || req.path);
+        console.error('Unhandled share route error:', {
+          path: safePath,
+          ...sanitizeErrorForLogs(err),
+        });
+        res.status(500).send('Internal server error.');
         return;
       }
       next(err);

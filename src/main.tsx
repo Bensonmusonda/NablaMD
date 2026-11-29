@@ -1,24 +1,37 @@
 import {createRoot} from 'react-dom/client';
-import {registerSW} from 'virtual:pwa-register';
 import 'katex/dist/katex.min.css';
-import App from './App.tsx';
 import './index.css';
+import {extractShareTokenFromPath, isShareRoutePath} from './lib/publicShare';
 
-registerSW({immediate: true});
+const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+const rootEl = document.getElementById('root')!;
 
-if (import.meta.env.DEV && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    void navigator.serviceWorker
-      .getRegistration('/')
-      .then((existing) => {
-        if (!existing) {
-          return navigator.serviceWorker.register('/sw.js', {scope: '/'});
-        }
-      })
-      .catch(() => {
-        // Ignore service worker registration errors in restricted contexts
-      });
+if (isShareRoutePath(pathname)) {
+  const token = extractShareTokenFromPath(pathname);
+  void import('./components/SharedNotePage').then(({SharedNotePage}) => {
+    createRoot(rootEl).render(<SharedNotePage token={token} />);
   });
-}
+} else {
+  void Promise.all([import('virtual:pwa-register'), import('./App.tsx')]).then(
+    ([{registerSW}, {default: App}]) => {
+      registerSW({immediate: true});
 
-createRoot(document.getElementById('root')!).render(<App />);
+      if (import.meta.env.DEV && 'serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          void navigator.serviceWorker
+            .getRegistration('/')
+            .then((existing) => {
+              if (!existing) {
+                return navigator.serviceWorker.register('/sw.js', {scope: '/'});
+              }
+            })
+            .catch(() => {
+              // Ignore service worker registration errors in restricted contexts
+            });
+        });
+      }
+
+      createRoot(rootEl).render(<App />);
+    }
+  );
+}

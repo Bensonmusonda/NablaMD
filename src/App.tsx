@@ -46,6 +46,8 @@ import {
 import { NablaBrandLockup } from './components/NablaBrand';
 import { ProFeaturePrompt } from './components/ProFeaturePrompt';
 import { SettingsModal } from './components/SettingsModal';
+import { SharedNotePage } from './components/SharedNotePage';
+import { ShareNoteModal } from './components/ShareNoteModal';
 import { VersionHistoryModal } from './components/VersionHistoryModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 import { FolioProvider, useFolio } from './context/FolioContext';
@@ -55,6 +57,7 @@ import { usePWAInstall } from './hooks/usePWAInstall';
 import { downloadLatexFile } from './lib/latexExport';
 import { downloadMarkdownFile } from './lib/localDirectory';
 import { createNoteVersionSnapshot, VersionApiError } from './lib/noteVersions';
+import { extractShareTokenFromPath, isShareRoutePath } from './lib/publicShare';
 import { EditorMode } from './types/folio';
 
 const QUICK_SNIPPETS: Array<{
@@ -200,6 +203,7 @@ function FolioWorkspaceShell() {
   );
   const [settingsDirectDetail, setSettingsDirectDetail] = useState(false);
   const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
   const [autoSnapshotResetTick, setAutoSnapshotResetTick] = useState(0);
   const [focusMode, setFocusMode] = useState(false);
   const [aiPaneOpen, setAiPaneOpen] = useState(false);
@@ -208,7 +212,16 @@ function FolioWorkspaceShell() {
   const [docMenuAnchor, setDocMenuAnchor] = useState<HTMLElement | null>(null);
   const [proPromptFeature, setProPromptFeature] = useState<string | null>(null);
   const { isOnline } = usePWAInstall();
-  const { canUse } = usePlan();
+  const { canUse, getLimit, sharesEnabled } = usePlan();
+
+  const handleOpenShare = React.useCallback(() => {
+    if (!activeDocument || !sharesEnabled) return;
+    if (getLimit('shareLinks') <= 0) {
+      setProPromptFeature('Public Share Links');
+      return;
+    }
+    setShareModalOpen(true);
+  }, [activeDocument, getLimit, sharesEnabled]);
 
   const editorRef = useRef<LiveMarkdownEditorHandle | null>(null);
 
@@ -309,7 +322,7 @@ function FolioWorkspaceShell() {
         return;
       }
 
-      if (settingsOpen || versionHistoryOpen || !activeDocument) return;
+      if (settingsOpen || versionHistoryOpen || shareModalOpen || !activeDocument) return;
       const target = e.target as HTMLElement | null;
       const tagName = target?.tagName?.toLowerCase();
       if (tagName === 'input' || tagName === 'textarea' || tagName === 'math-field' || target?.closest('math-field')) {
@@ -335,7 +348,7 @@ function FolioWorkspaceShell() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDocument, editorMode, focusMode, redo, settingsOpen, undo, versionHistoryOpen]);
+  }, [activeDocument, editorMode, focusMode, redo, settingsOpen, shareModalOpen, undo, versionHistoryOpen]);
 
   const openSettings = (
     section: 'appearance' | 'plugins' | 'sync' = 'appearance',
@@ -679,6 +692,8 @@ function FolioWorkspaceShell() {
               syncStatus={syncStatus}
               isCloudSignedIn={Boolean(user)}
               showNoteMeta={showNoteMeta}
+              showShareButton={Boolean(user?.emailVerified && sharesEnabled)}
+              onOpenShare={handleOpenShare}
               onToggleNoteMeta={() => setShowNoteMeta(!showNoteMeta)}
               onChangeContent={updateDocumentContent}
               onRenameTitle={(id, title) => void renameDocument(id, title)}
@@ -893,6 +908,17 @@ function FolioWorkspaceShell() {
         onShowToast={showToast}
       />
 
+      {/* Public Share Links Modal (Pro only; hidden when SHARES_ENABLED is off) */}
+      <ShareNoteModal
+        isOpen={shareModalOpen}
+        onClose={() => setShareModalOpen(false)}
+        docId={activeDocument?.id ?? null}
+        docTitle={activeDocument?.title ?? 'Untitled Note'}
+        onFlushBeforeShare={flushDocumentNow}
+        onShowToast={showToast}
+        onRequirePro={() => setProPromptFeature('Public Share Links')}
+      />
+
       {/* Pro Feature Prompt (shown only when a gated action is attempted) */}
       <ProFeaturePrompt
         isOpen={Boolean(proPromptFeature)}
@@ -915,6 +941,14 @@ function FolioWorkspaceShell() {
 }
 
 export default function App() {
+  if (typeof window !== 'undefined' && isShareRoutePath(window.location.pathname)) {
+    return (
+      <ErrorBoundary>
+        <SharedNotePage token={extractShareTokenFromPath(window.location.pathname)} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <FolioProvider>

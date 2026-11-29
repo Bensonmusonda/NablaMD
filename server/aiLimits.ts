@@ -54,6 +54,8 @@ export interface AiLimitsConfig {
     mediaUploadMax: number;
     mediaDeleteMax: number;
     versionsWriteMax: number;
+    sharesWriteMax: number;
+    publicShareReadMax: number;
   };
   media: {
     maxImageUploadBytes: number;
@@ -61,6 +63,13 @@ export interface AiLimitsConfig {
   versions: {
     perMinuteLimit: number;
     maxLabelChars: number;
+    deleteBatchSize: number;
+  };
+  shares: {
+    perMinuteLimit: number;
+    maxTitleChars: number;
+    maxContentChars: number;
+    allowedExpiryDays: readonly [7, 30, 90];
     deleteBatchSize: number;
   };
   photoToNote: {
@@ -126,6 +135,8 @@ export const AI_LIMITS_CONFIG: AiLimitsConfig = {
     mediaUploadMax: 15,
     mediaDeleteMax: 20,
     versionsWriteMax: 30,
+    sharesWriteMax: 20,
+    publicShareReadMax: 30,
   },
   media: {
     maxImageUploadBytes: 6 * 1024 * 1024, // 6 MiB per note image upload
@@ -133,6 +144,13 @@ export const AI_LIMITS_CONFIG: AiLimitsConfig = {
   versions: {
     perMinuteLimit: 20,
     maxLabelChars: 80,
+    deleteBatchSize: 400,
+  },
+  shares: {
+    perMinuteLimit: 10,
+    maxTitleChars: 160,
+    maxContentChars: 250_000,
+    allowedExpiryDays: [7, 30, 90],
     deleteBatchSize: 400,
   },
   photoToNote: {

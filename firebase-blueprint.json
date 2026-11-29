@@ -451,6 +451,70 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ShareSnapshot": {
+      "title": "ShareSnapshot",
+      "description": "Server-only read-only snapshot of a shared note keyed by the SHA-256 hash of a 128-bit random token.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "docId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 250000
+        },
+        "createdAtMs": {
+          "type": "integer"
+        },
+        "updatedAtMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expiresAtMs": {
+          "type": ["integer", "null"]
+        },
+        "expiresAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "revoked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "docId",
+        "title",
+        "content",
+        "createdAtMs",
+        "updatedAtMs",
+        "createdAt",
+        "updatedAt",
+        "expiresAtMs",
+        "expiresAt",
+        "revoked"
+      ]
     }
   },
   "firestore": {
@@ -485,6 +549,10 @@
     "/users/{userId}/aiChats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/AiChatMessage" },
       "description": "Individual messages and per-response rollback snapshots for an AI chat session."
+    },
+    "/shares/{shareHash}": {
+      "schema": { "$ref": "#/entities/ShareSnapshot" },
+      "description": "Server-only public share link snapshots keyed by SHA-256 token hash (default-denied for all client SDK access)."
     }
   }
 }
