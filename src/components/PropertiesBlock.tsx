@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
+import { sanitizeLinkHref } from '../lib/safeUrl';
 import {
   coerceValueForType,
   FrontmatterProperty,
@@ -429,14 +430,15 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
         </button>
       );
     }
-    if (/^https?:\/\/\S+$/i.test(trimmed)) {
+    const safeHref = sanitizeLinkHref(trimmed, { allowRelative: false });
+    if (safeHref) {
       return (
         <a
-          href={trimmed}
+          href={safeHref}
           target="_blank"
           rel="noopener noreferrer"
           onClick={(e) => e.stopPropagation()}
-          title={`Open ${trimmed}`}
+          title={`Open ${safeHref}`}
           className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] hover:opacity-85 cursor-pointer"
         >
           <span>Open</span>
@@ -800,10 +802,11 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
                                 </button>
                               );
                             }
-                            if (/^https?:\/\/\S+$/i.test(raw)) {
+                            const safeHref = sanitizeLinkHref(raw, { allowRelative: false });
+                            if (safeHref) {
                               return (
                                 <a
-                                  href={raw}
+                                  href={safeHref}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="text-[var(--folio-accent-fg)] underline decoration-current/40 underline-offset-2 truncate"

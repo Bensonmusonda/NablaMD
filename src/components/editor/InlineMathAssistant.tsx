@@ -605,7 +605,7 @@ export const InlineMathAssistantBar: React.FC<InlineMathAssistantBarProps> = ({
       data-inline-math-sheet="true"
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className="fixed bottom-12 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-[680px] z-30 rounded-2xl bg-[#FFFFFF] sepia:bg-[#FAF5EB] dark:bg-[#16181D] border border-[#E5E5E2] sepia:border-[#DDD2BE] dark:border-[#262932] ring-1 ring-[var(--folio-accent)]/35 shadow-xl overflow-hidden"
+      className="fixed bottom-[calc(3rem+var(--nabla-keyboard-offset,0px))] left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-[680px] z-30 rounded-2xl bg-[#FFFFFF] sepia:bg-[#FAF5EB] dark:bg-[#16181D] border border-[#E5E5E2] sepia:border-[#DDD2BE] dark:border-[#262932] ring-1 ring-[var(--folio-accent)]/35 shadow-xl overflow-hidden"
     >
       {/* Header Bar */}
       <div

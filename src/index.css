@@ -391,6 +391,10 @@ math-field.nabla-math-field::part(menu-toggle) {
 
   .nabla-app-shell {
     display: block !important;
+    position: static !important;
+    top: auto !important;
+    left: auto !important;
+    right: auto !important;
     height: auto !important;
     min-height: 0 !important;
     overflow: visible !important;

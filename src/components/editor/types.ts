@@ -65,12 +65,44 @@ export interface SingleLineSelectionInfo {
   text: string;
 }
 
+export interface LiveCutRange {
+  startLine: number;
+  endLine: number;
+  beforeRaw: string;
+  afterRaw: string;
+}
+
+export type LivePasteTarget =
+  | {
+      kind: 'range';
+      startLine: number;
+      endLine: number;
+      beforeRaw: string;
+      afterRaw: string;
+      canDropEmptyPrefix: boolean;
+      fallbackFocusLine: number;
+      fallbackFocusOffset: number;
+    }
+  | {
+      kind: 'after-block';
+      line: number;
+    }
+  | {
+      kind: 'canvas-end';
+    };
+
 export type ContextMenuLinkTarget =
   | { kind: 'wikilink'; target: string }
   | { kind: 'url'; href: string; label: string };
 
 export type EditorContextMenuState =
-  | { kind: 'canvas'; position: { x: number; y: number } }
+  | {
+      kind: 'canvas';
+      position: { x: number; y: number };
+      selectedText?: string;
+      pasteTarget?: LivePasteTarget;
+      cutRange?: LiveCutRange | null;
+    }
   | {
       kind: 'block';
       blockStartLine: number;
@@ -78,6 +110,8 @@ export type EditorContextMenuState =
       selectedText?: string;
       singleLineSelection?: SingleLineSelectionInfo | null;
       linkTarget?: ContextMenuLinkTarget | null;
+      pasteTarget?: LivePasteTarget;
+      cutRange?: LiveCutRange | null;
     };
 
 export interface ActiveInlineMathState {

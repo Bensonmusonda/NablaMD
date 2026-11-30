@@ -37,6 +37,7 @@ import { ImportedDirectoryBundle } from '../lib/localDirectory';
 import { syncAllPendingMediaAssets } from '../lib/mediaStorage';
 import { deleteNoteCascadeOnServer } from '../lib/noteVersions';
 import { isAccentPaletteId } from '../lib/themePalettes';
+import { sortDocumentsAlphabetically, sortFoldersAlphabetically } from '../lib/workspaceSort';
 import {
   AccentPaletteId,
   EditorMode,
@@ -291,8 +292,8 @@ function loadCloudBootCache(): CloudBootCache | null {
     return {
       uid: parsed.uid,
       workspaces: parsed.workspaces,
-      folders: parsed.folders || [],
-      documents: parsed.documents,
+      folders: sortFoldersAlphabetically(parsed.folders || []),
+      documents: sortDocumentsAlphabetically(parsed.documents),
       plugins: parsed.plugins || [],
       activeWorkspaceId: parsed.activeWorkspaceId || parsed.workspaces[0].id,
       activeDocumentId: parsed.activeDocumentId || parsed.documents[0].id,
@@ -315,6 +316,8 @@ function loadLocalSnapshot(): LocalSnapshot {
   const cachedPrefs = loadCachedPreferences();
   const fallback: LocalSnapshot = {
     ...starter,
+    folders: sortFoldersAlphabetically(starter.folders),
+    documents: sortDocumentsAlphabetically(starter.documents),
     theme: cachedPrefs.theme || 'light',
     accentPalette: cachedPrefs.accentPalette || 'amber',
     proseFont: cachedPrefs.proseFont || 'serif',
@@ -356,8 +359,8 @@ function loadLocalSnapshot(): LocalSnapshot {
 
     return {
       workspaces: parsed.workspaces,
-      folders: parsed.folders || [],
-      documents: docs,
+      folders: sortFoldersAlphabetically(parsed.folders || []),
+      documents: sortDocumentsAlphabetically(docs),
       plugins: parsed.plugins?.length ? parsed.plugins : starter.plugins,
       theme:
         cachedPrefs.theme ||
@@ -444,6 +447,10 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const dirtyDocTimers = useRef<Map<string, number>>(new Map());
   const dirtyDocMaxWaitTimers = useRef<Map<string, number>>(new Map());
   const pendingContents = useRef<Map<string, string>>(new Map());
+  const pendingCreatedWorkspacesRef = useRef<Map<string, Workspace>>(new Map());
+  const pendingCreatedFoldersRef = useRef<Map<string, Folder>>(new Map());
+  const pendingCreatedDocsRef = useRef<Map<string, MarkdownDocument>>(new Map());
+  const pendingDocCreatePromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   const [dirtyDocIds, setDirtyDocIds] = useState<Record<string, boolean>>({});
   const [linkBackStack, setLinkBackStack] = useState<Array<{ workspaceId: string; docId: string }>>(
     []
@@ -787,6 +794,10 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const unsubAuth = onAuthStateChanged(auth, async (nextUser) => {
       cleanupListeners();
+      pendingCreatedWorkspacesRef.current.clear();
+      pendingCreatedFoldersRef.current.clear();
+      pendingCreatedDocsRef.current.clear();
+      pendingDocCreatePromisesRef.current.clear();
       cloudDocsHydratedRef.current = false;
       setUser(nextUser);
       setAuthReady(true);
@@ -854,19 +865,26 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           wsInitialized = true;
 
-          const list: Workspace[] = snap.docs
-            .map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                ownerId: String(data.ownerId || uid),
-                name: String(data.name || 'Workspace'),
-                sourceType: data.sourceType === 'local-import' ? 'local-import' : 'cloud',
-                createdAt: toMillis(data.createdAt),
-                updatedAt: toMillis(data.updatedAt),
-              } as Workspace;
-            })
-            .sort((a, b) => a.createdAt - b.createdAt);
+          const seenWsIds = new Set<string>();
+          const list: Workspace[] = snap.docs.map((d) => {
+            seenWsIds.add(d.id);
+            pendingCreatedWorkspacesRef.current.delete(d.id);
+            const data = d.data();
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId || uid),
+              name: String(data.name || 'Workspace'),
+              sourceType: data.sourceType === 'local-import' ? 'local-import' : 'cloud',
+              createdAt: toMillis(data.createdAt),
+              updatedAt: toMillis(data.updatedAt),
+            } as Workspace;
+          });
+          for (const pendingWs of pendingCreatedWorkspacesRef.current.values()) {
+            if (!seenWsIds.has(pendingWs.id)) {
+              list.push(pendingWs);
+            }
+          }
+          list.sort((a, b) => a.createdAt - b.createdAt);
 
           setWorkspaces(list);
           setActiveWorkspaceId((prev) => {
@@ -899,21 +917,27 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           foldersInitialized = true;
 
-          const list: Folder[] = snap.docs
-            .map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                ownerId: String(data.ownerId || uid),
-                workspaceId: String(data.workspaceId || ''),
-                parentFolderId: String(data.parentFolderId || ''),
-                name: String(data.name || 'Folder'),
-                createdAt: toMillis(data.createdAt),
-                updatedAt: toMillis(data.updatedAt),
-              };
-            })
-            .sort((a, b) => a.name.localeCompare(b.name));
-          setFolders(list);
+          const seenFolderIds = new Set<string>();
+          const rawFolders: Folder[] = snap.docs.map((d) => {
+            seenFolderIds.add(d.id);
+            pendingCreatedFoldersRef.current.delete(d.id);
+            const data = d.data();
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId || uid),
+              workspaceId: String(data.workspaceId || ''),
+              parentFolderId: String(data.parentFolderId || ''),
+              name: String(data.name || 'Folder'),
+              createdAt: toMillis(data.createdAt),
+              updatedAt: toMillis(data.updatedAt),
+            };
+          });
+          for (const pendingFolder of pendingCreatedFoldersRef.current.values()) {
+            if (!seenFolderIds.has(pendingFolder.id)) {
+              rawFolders.push(pendingFolder);
+            }
+          }
+          setFolders(sortFoldersAlphabetically(rawFolders));
         },
         (error) => {
           if (isTransientFirestoreError(error)) return;
@@ -930,22 +954,32 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           docsInitialized = true;
 
-          const list: MarkdownDocument[] = snap.docs
-            .map((d) => {
-              const data = d.data();
-              const pending = pendingContents.current.get(d.id);
-              return {
-                id: d.id,
-                ownerId: String(data.ownerId || uid),
-                workspaceId: String(data.workspaceId || ''),
-                folderId: String(data.folderId || ''),
-                title: String(data.title || 'Untitled'),
-                content: pending !== undefined ? pending : String(data.content || ''),
-                createdAt: toMillis(data.createdAt),
-                updatedAt: toMillis(data.updatedAt),
-              };
-            })
-            .sort((a, b) => b.updatedAt - a.updatedAt);
+          const seenDocIds = new Set<string>();
+          const rawDocs: MarkdownDocument[] = snap.docs.map((d) => {
+            seenDocIds.add(d.id);
+            pendingCreatedDocsRef.current.delete(d.id);
+            const data = d.data();
+            const pending = pendingContents.current.get(d.id);
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId || uid),
+              workspaceId: String(data.workspaceId || ''),
+              folderId: String(data.folderId || ''),
+              title: String(data.title || 'Untitled'),
+              content: pending !== undefined ? pending : String(data.content || ''),
+              createdAt: toMillis(data.createdAt),
+              updatedAt: toMillis(data.updatedAt),
+            };
+          });
+          for (const pendingDoc of pendingCreatedDocsRef.current.values()) {
+            if (!seenDocIds.has(pendingDoc.id)) {
+              const pendingText = pendingContents.current.get(pendingDoc.id);
+              rawDocs.push(
+                pendingText !== undefined ? { ...pendingDoc, content: pendingText } : pendingDoc
+              );
+            }
+          }
+          const list = sortDocumentsAlphabetically(rawDocs);
 
           setDocuments(list);
           if (!docRestoredFromStorage && list.length > 0) {
@@ -1182,6 +1216,15 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setDirtyDocIds((prev) => (prev[docId] ? prev : { ...prev, [docId]: true }));
         setSyncStatus('local');
         return false;
+      }
+
+      const pendingCreate = pendingDocCreatePromisesRef.current.get(docId);
+      if (pendingCreate) {
+        try {
+          await pendingCreate;
+        } catch {
+          return false;
+        }
       }
 
       pendingContents.current.delete(docId);
@@ -1424,29 +1467,38 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const docId = makeSafeId('doc');
       const now = Date.now();
       const ownerId = user?.uid || 'local';
-      const initialContent = `# ${name}\n\nStart capturing notes for **${name}** here.`;
+      const initialContent = '';
+      const newWs: Workspace = {
+        id: wsId,
+        ownerId,
+        name,
+        sourceType: 'cloud',
+        createdAt: now,
+        updatedAt: now,
+      };
+      const newDoc: MarkdownDocument = {
+        id: docId,
+        ownerId,
+        workspaceId: wsId,
+        folderId: '',
+        title: 'Overview',
+        content: initialContent,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      if (user) {
+        pendingCreatedWorkspacesRef.current.set(wsId, newWs);
+        pendingCreatedDocsRef.current.set(docId, newDoc);
+      }
+
+      setWorkspaces((prev) => [...prev, newWs]);
+      setDocuments((prev) => sortDocumentsAlphabetically([...prev, newDoc]));
+      setActiveWorkspaceId(wsId);
+      setActiveDocumentId(docId);
+      showToast(`Created workspace "${name}"`);
 
       if (!user) {
-        setWorkspaces((prev) => [
-          ...prev,
-          { id: wsId, ownerId, name, sourceType: 'cloud', createdAt: now, updatedAt: now },
-        ]);
-        setDocuments((prev) => [
-          {
-            id: docId,
-            ownerId,
-            workspaceId: wsId,
-            folderId: '',
-            title: 'Overview',
-            content: initialContent,
-            createdAt: now,
-            updatedAt: now,
-          },
-          ...prev,
-        ]);
-        setActiveWorkspaceId(wsId);
-        setActiveDocumentId(docId);
-        showToast(`Created workspace "${name}"`);
         return;
       }
 
@@ -1469,14 +1521,26 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      try {
-        await batch.commit();
-        setActiveWorkspaceId(wsId);
-        setActiveDocumentId(docId);
-        showToast(`Created workspace "${name}"`);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/workspaces/${wsId}`);
-      }
+
+      const writePromise = (async () => {
+        try {
+          await batch.commit();
+        } catch (err) {
+          if (isTransientFirestoreError(err)) {
+            setSyncStatus('local');
+            return;
+          }
+          pendingCreatedWorkspacesRef.current.delete(wsId);
+          pendingCreatedDocsRef.current.delete(docId);
+          setWorkspaces((prev) => prev.filter((w) => w.id !== wsId));
+          setDocuments((prev) => prev.filter((d) => d.id !== docId));
+          handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/workspaces/${wsId}`);
+        } finally {
+          pendingDocCreatePromisesRef.current.delete(docId);
+        }
+      })();
+      pendingDocCreatePromisesRef.current.set(docId, writePromise);
+      await writePromise;
     },
     [showToast, user]
   );
@@ -1564,20 +1628,22 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const folderId = makeSafeId('fld');
       const now = Date.now();
       const ownerId = user?.uid || 'local';
+      const newFolder: Folder = {
+        id: folderId,
+        ownerId,
+        workspaceId: activeWorkspaceId,
+        parentFolderId,
+        name,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      if (user) {
+        pendingCreatedFoldersRef.current.set(folderId, newFolder);
+      }
+      setFolders((prev) => sortFoldersAlphabetically([...prev, newFolder]));
 
       if (!user) {
-        setFolders((prev) => [
-          ...prev,
-          {
-            id: folderId,
-            ownerId,
-            workspaceId: activeWorkspaceId,
-            parentFolderId,
-            name,
-            createdAt: now,
-            updatedAt: now,
-          },
-        ]);
         return;
       }
 
@@ -1593,6 +1659,12 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
+        if (isTransientFirestoreError(err)) {
+          setSyncStatus('local');
+          return;
+        }
+        pendingCreatedFoldersRef.current.delete(folderId);
+        setFolders((prev) => prev.filter((f) => f.id !== folderId));
         handleFirestoreError(err, OperationType.CREATE, path);
       }
     },
@@ -1603,10 +1675,20 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     async (folderId: string, rawName: string) => {
       const name = rawName.trim().slice(0, 80);
       if (!name) return;
-      if (!user) {
-        setFolders((prev) =>
+      const pendingFolder = pendingCreatedFoldersRef.current.get(folderId);
+      if (pendingFolder) {
+        pendingCreatedFoldersRef.current.set(folderId, {
+          ...pendingFolder,
+          name,
+          updatedAt: Date.now(),
+        });
+      }
+      setFolders((prev) =>
+        sortFoldersAlphabetically(
           prev.map((f) => (f.id === folderId ? { ...f, name, updatedAt: Date.now() } : f))
-        );
+        )
+      );
+      if (!user) {
         return;
       }
       const path = `users/${user.uid}/folders/${folderId}`;
@@ -1715,45 +1797,63 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const docId = makeSafeId('doc');
       const now = Date.now();
       const ownerId = user?.uid || 'local';
-      const content = (initialContent ?? `# ${title}\n\n`).slice(0, 250000);
+      const content = (initialContent ?? '').slice(0, 250000);
+      const newDoc: MarkdownDocument = {
+        id: docId,
+        ownerId,
+        workspaceId: activeWorkspaceId,
+        folderId,
+        title,
+        content,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      if (activeDocumentId) {
+        void flushPendingDoc(activeDocumentId);
+      }
+
+      if (user) {
+        pendingCreatedDocsRef.current.set(docId, newDoc);
+      }
+
+      setDocuments((prev) => sortDocumentsAlphabetically([...prev, newDoc]));
+      setActiveDocumentId(docId);
 
       if (!user) {
-        setDocuments((prev) => [
-          {
-            id: docId,
-            ownerId,
-            workspaceId: activeWorkspaceId,
-            folderId,
-            title,
-            content,
-            createdAt: now,
-            updatedAt: now,
-          },
-          ...prev,
-        ]);
-        setActiveDocumentId(docId);
         return docId;
       }
 
       const path = `users/${user.uid}/documents/${docId}`;
-      try {
-        await setDoc(doc(db, `users/${user.uid}/documents`, docId), {
-          id: docId,
-          ownerId: user.uid,
-          workspaceId: activeWorkspaceId,
-          folderId,
-          title,
-          content,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        setActiveDocumentId(docId);
-        return docId;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      const writePromise = (async () => {
+        try {
+          await setDoc(doc(db, `users/${user.uid}/documents`, docId), {
+            id: docId,
+            ownerId: user.uid,
+            workspaceId: activeWorkspaceId,
+            folderId,
+            title,
+            content,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          if (isTransientFirestoreError(err)) {
+            setSyncStatus('local');
+            return;
+          }
+          pendingCreatedDocsRef.current.delete(docId);
+          setDocuments((prev) => prev.filter((d) => d.id !== docId));
+          handleFirestoreError(err, OperationType.CREATE, path);
+        } finally {
+          pendingDocCreatePromisesRef.current.delete(docId);
+        }
+      })();
+      pendingDocCreatePromisesRef.current.set(docId, writePromise);
+      await writePromise;
+      return docId;
     },
-    [activeWorkspaceId, user]
+    [activeDocumentId, activeWorkspaceId, flushPendingDoc, user]
   );
 
   const applyContentSnapshot = useCallback(
@@ -1847,10 +1947,28 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const renameDocument = useCallback(
     async (docId: string, rawTitle: string) => {
       const title = rawTitle.trim().slice(0, 160) || 'Untitled Note';
+      const pendingDoc = pendingCreatedDocsRef.current.get(docId);
+      if (pendingDoc) {
+        pendingCreatedDocsRef.current.set(docId, {
+          ...pendingDoc,
+          title,
+          updatedAt: Date.now(),
+        });
+      }
       setDocuments((prev) =>
-        prev.map((d) => (d.id === docId ? { ...d, title, updatedAt: Date.now() } : d))
+        sortDocumentsAlphabetically(
+          prev.map((d) => (d.id === docId ? { ...d, title, updatedAt: Date.now() } : d))
+        )
       );
       if (!user) return;
+      const pendingCreate = pendingDocCreatePromisesRef.current.get(docId);
+      if (pendingCreate) {
+        try {
+          await pendingCreate;
+        } catch {
+          return;
+        }
+      }
       const path = `users/${user.uid}/documents/${docId}`;
       try {
         await updateDoc(doc(db, `users/${user.uid}/documents`, docId), {
@@ -1869,12 +1987,28 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const target = documentsRef.current.find((d) => d.id === docId);
       if (!target || target.folderId === folderId) return;
 
+      const pendingDoc = pendingCreatedDocsRef.current.get(docId);
+      if (pendingDoc) {
+        pendingCreatedDocsRef.current.set(docId, {
+          ...pendingDoc,
+          folderId,
+          updatedAt: Date.now(),
+        });
+      }
       setDocuments((prev) =>
         prev.map((d) => (d.id === docId ? { ...d, folderId, updatedAt: Date.now() } : d))
       );
       if (!user) {
         showToast('Note moved');
         return;
+      }
+      const pendingCreate = pendingDocCreatePromisesRef.current.get(docId);
+      if (pendingCreate) {
+        try {
+          await pendingCreate;
+        } catch {
+          return;
+        }
       }
       const path = `users/${user.uid}/documents/${docId}`;
       try {
@@ -1895,6 +2029,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const wsDocs = documents.filter((d) => d.workspaceId === activeWorkspaceId && d.id !== docId);
       clearDocSyncTimers(docId);
       pendingContents.current.delete(docId);
+      pendingCreatedDocsRef.current.delete(docId);
       setDirtyDocIds((prev) => {
         if (!prev[docId]) return prev;
         const next = { ...prev };
@@ -1907,6 +2042,15 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (activeDocumentId === docId) setActiveDocumentId(wsDocs[0]?.id || '');
         showToast('Note deleted');
         return;
+      }
+
+      const pendingCreate = pendingDocCreatePromisesRef.current.get(docId);
+      if (pendingCreate) {
+        try {
+          await pendingCreate;
+        } catch {
+          // Proceed with delete attempt regardless
+        }
       }
 
       const path = `users/${user.uid}/documents/${docId}`;
@@ -1973,11 +2117,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       pushBackEntry();
       if (activeDocumentId) void flushPendingDoc(activeDocumentId);
-      await createDocument(
-        targetTitle.trim(),
-        '',
-        `# ${targetTitle.trim()}\n\nLinked note created from wiki-link.`
-      );
+      await createDocument(targetTitle.trim(), '');
       showToast(`Created "${targetTitle.trim()}"`);
     },
     [activeDocumentId, activeWorkspaceId, createDocument, documents, flushPendingDoc, showToast]
@@ -2036,12 +2176,14 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updatedAt: now,
       };
 
+      const sortedNewDocs = sortDocumentsAlphabetically(newDocs);
+
       if (!user) {
         setWorkspaces((prev) => [...prev, newWs]);
-        setFolders((prev) => [...prev, ...newFolders]);
-        setDocuments((prev) => [...newDocs, ...prev]);
+        setFolders((prev) => sortFoldersAlphabetically([...prev, ...newFolders]));
+        setDocuments((prev) => sortDocumentsAlphabetically([...prev, ...sortedNewDocs]));
         setActiveWorkspaceId(wsId);
-        if (newDocs[0]) setActiveDocumentId(newDocs[0].id);
+        if (sortedNewDocs[0]) setActiveDocumentId(sortedNewDocs[0].id);
         showToast(`Imported "${newWs.name}" (${newDocs.length} notes)`);
         return;
       }
@@ -2082,7 +2224,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       try {
         await batch.commit();
         setActiveWorkspaceId(wsId);
-        if (newDocs[0]) setActiveDocumentId(newDocs[0].id);
+        if (sortedNewDocs[0]) setActiveDocumentId(sortedNewDocs[0].id);
         showToast(`Synced folder "${newWs.name}" (${newDocs.length} notes)`);
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/workspaces/${wsId}`);

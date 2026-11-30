@@ -1,4 +1,5 @@
 import { PluginAccentColor, SyntaxPlugin } from '../types/folio';
+import { sanitizeLinkHref } from './safeUrl';
 
 export interface CompiledPlugin {
   plugin: SyntaxPlugin;
@@ -94,7 +95,13 @@ export function compileActivePlugins(plugins: SyntaxPlugin[]): {
       ? (plugin.flags.includes('g') ? plugin.flags : `${plugin.flags}g`)
       : plugin.flags.replace(/g/g, '');
 
-    const checked = validateRegexPattern(plugin.pattern, baseFlags);
+    const pattern =
+      plugin.id === 'plugin_callouts' &&
+      plugin.pattern === '^>\\s*\\[!(NOTE|TIP|WARN|IDEA)\\]\\s*(.+)$'
+        ? '^>\\s*\\[!(NOTE|TIP|WARN|IDEA)\\]\\s*(.*)$'
+        : plugin.pattern;
+
+    const checked = validateRegexPattern(pattern, baseFlags);
     if (!checked.valid || !checked.regex) continue;
 
     if (plugin.scope === 'inline') {
@@ -108,20 +115,7 @@ export function compileActivePlugins(plugins: SyntaxPlugin[]): {
 }
 
 export function sanitizeHref(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('#') || trimmed.startsWith('/')) {
-    return trimmed;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return sanitizeLinkHref(rawUrl, { allowRelative: true });
 }
 
 export function formatMathText(raw: string): string {

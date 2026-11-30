@@ -3,11 +3,17 @@ import {
   serializeInlineDomToMarkdown,
 } from '../../lib/inlineDom';
 import { MarkdownBlock } from '../../lib/markdownEngine';
+import {
+  reconstructRawLineFromBlock,
+  resolveEditorSelection,
+} from '../../lib/selectionMarkdown';
 import { EditorMode, ProseFont, SyncStatus } from '../../types/folio';
 import {
   ContextMenuLinkTarget,
   EditorContextMenuState,
   EditorSelectionSnapshot,
+  LiveCutRange,
+  LivePasteTarget,
   SingleLineSelectionInfo,
 } from './types';
 
@@ -36,27 +42,7 @@ export function getCaretPointFromCoords(
 }
 
 export function reconstructRawLine(block: MarkdownBlock, innerText: string): string {
-  switch (block.type) {
-    case 'heading':
-      return `${'#'.repeat(block.level || 1)} ${innerText}`;
-    case 'task':
-      return `${'  '.repeat(block.indent || 0)}- [${block.checked ? 'x' : ' '}] ${innerText}`;
-    case 'bullet':
-      return `${'  '.repeat(block.indent || 0)}- ${innerText}`;
-    case 'ordered':
-      return `${'  '.repeat(block.indent || 0)}${block.orderedMarker || '1.'} ${innerText}`;
-    case 'blockquote':
-      return `> ${innerText}`;
-    case 'plugin-block': {
-      const m = block.raw.match(/^(>\s*\[![A-Za-z]+\]\s*)/);
-      if (m) return `${m[1]}${innerText}`;
-      const colon = block.raw.match(/^(::\w+\s+)/);
-      if (colon) return `${colon[1]}${innerText}`;
-      return innerText;
-    }
-    default:
-      return innerText;
-  }
+  return reconstructRawLineFromBlock(block, innerText);
 }
 
 export function getFontBodyClass(proseFont: ProseFont): string {
@@ -75,6 +61,7 @@ export function getSyncLabel(syncStatus: SyncStatus, isCloudSignedIn: boolean): 
 export function captureSelectionSnapshot(
   docId: string,
   editorMode: EditorMode,
+  blocks: MarkdownBlock[],
   container: HTMLDivElement | null,
   lineElements: Map<number, HTMLDivElement>,
   rawTextarea: HTMLTextAreaElement | null
@@ -106,45 +93,19 @@ export function captureSelectionSnapshot(
     return null;
   }
 
-  const text = sel.toString();
+  const resolved = resolveEditorSelection(range, container, blocks, lineElements, editorMode);
+  const text = resolved?.markdown || sel.toString();
   if (!text.trim()) return null;
 
   let liveLine: EditorSelectionSnapshot['liveLine'];
-  const startBlockNode =
-    range.startContainer instanceof Element
-      ? range.startContainer.closest('[data-block-start]')
-      : range.startContainer.parentElement?.closest('[data-block-start]');
-  const startLineAttr = startBlockNode?.getAttribute('data-block-start');
-  if (startLineAttr !== null && startLineAttr !== undefined) {
-    const lineNum = Number(startLineAttr);
-    const lineEl = lineElements.get(lineNum);
-    if (
-      lineEl &&
-      lineEl.contains(range.startContainer) &&
-      lineEl.contains(range.endContainer)
-    ) {
-      const sOff = getMarkdownOffsetAtPoint(
-        lineEl,
-        range.startContainer,
-        range.startOffset
-      ).mdOffset;
-      const eOff = getMarkdownOffsetAtPoint(
-        lineEl,
-        range.endContainer,
-        range.endOffset
-      ).mdOffset;
-      const minOff = Math.min(sOff, eOff);
-      const maxOff = Math.max(sOff, eOff);
-      if (maxOff > minOff) {
-        liveLine = {
-          startLine: lineNum,
-          startMdOffset: minOff,
-          endMdOffset: maxOff,
-          hasDomPrefix: lineEl.querySelector('[data-block-prefix]') !== null,
-          fullLineDomMd: serializeInlineDomToMarkdown(lineEl),
-        };
-      }
-    }
+  if (resolved?.singleLineSelection) {
+    liveLine = {
+      startLine: resolved.startBlock.startLine,
+      startMdOffset: resolved.singleLineSelection.startMdOffset,
+      endMdOffset: resolved.singleLineSelection.endMdOffset,
+      hasDomPrefix: resolved.singleLineSelection.hasDomPrefix,
+      fullLineDomMd: resolved.singleLineSelection.fullLineDomMd,
+    };
   }
 
   return {
@@ -159,6 +120,8 @@ export function buildBlockContextMenuState(
   targetEl: HTMLElement | null,
   block: MarkdownBlock,
   position: { x: number; y: number },
+  blocks: MarkdownBlock[],
+  editorMode: EditorMode,
   container: HTMLDivElement | null,
   lineElements: Map<number, HTMLDivElement>
 ): Extract<EditorContextMenuState, { kind: 'block' }> {
@@ -186,43 +149,94 @@ export function buildBlockContextMenuState(
   const sel = window.getSelection();
   let selectedText = '';
   let singleLineSelection: SingleLineSelectionInfo | null = null;
+  let cutRange: LiveCutRange | null = null;
+  let pasteTarget: LivePasteTarget | undefined;
 
-  if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+  if (sel && sel.rangeCount > 0 && !sel.isCollapsed && container) {
     const range = sel.getRangeAt(0);
     if (
-      container &&
-      (container.contains(range.startContainer) ||
-        container.contains(range.endContainer))
+      container.contains(range.startContainer) ||
+      container.contains(range.endContainer)
     ) {
-      selectedText = sel.toString();
-      const lineEl = lineElements.get(block.startLine);
-      if (
-        lineEl &&
-        lineEl.contains(range.startContainer) &&
-        lineEl.contains(range.endContainer)
-      ) {
-        const sOff = getMarkdownOffsetAtPoint(
-          lineEl,
-          range.startContainer,
-          range.startOffset
-        ).mdOffset;
-        const eOff = getMarkdownOffsetAtPoint(
-          lineEl,
-          range.endContainer,
-          range.endOffset
-        ).mdOffset;
-        const minOff = Math.min(sOff, eOff);
-        const maxOff = Math.max(sOff, eOff);
-        if (maxOff > minOff) {
-          singleLineSelection = {
-            fullLineDomMd: serializeInlineDomToMarkdown(lineEl),
-            hasDomPrefix: lineEl.querySelector('[data-block-prefix]') !== null,
-            startMdOffset: minOff,
-            endMdOffset: maxOff,
-            text: selectedText,
+      const resolved = resolveEditorSelection(range, container, blocks, lineElements, editorMode);
+      if (resolved) {
+        selectedText = resolved.markdown;
+        singleLineSelection = resolved.singleLineSelection;
+        if (editorMode === 'live' && !resolved.useNativeCopy) {
+          cutRange = {
+            startLine: resolved.startBlock.startLine,
+            endLine: resolved.endBlock.endLine,
+            beforeRaw: resolved.beforeRaw,
+            afterRaw: resolved.afterRaw,
+          };
+          pasteTarget = {
+            kind: 'range',
+            startLine: resolved.startBlock.startLine,
+            endLine: resolved.endBlock.endLine,
+            beforeRaw: resolved.beforeRaw,
+            afterRaw: resolved.afterRaw,
+            canDropEmptyPrefix: resolved.canDropEmptyPrefix,
+            fallbackFocusLine: resolved.startBlock.startLine,
+            fallbackFocusOffset: resolved.beforeRaw.length,
           };
         }
+      } else {
+        selectedText = sel.toString();
       }
+    }
+  }
+
+  // Snapshot collapsed caret or right-click point as paste target when no active selection
+  if (editorMode === 'live' && !pasteTarget) {
+    const lineEl = lineElements.get(block.startLine);
+    if (lineEl) {
+      const curDomMd = serializeInlineDomToMarkdown(lineEl);
+      const hasDomPrefix = lineEl.querySelector('[data-block-prefix]') !== null;
+      let caretMdOffset = curDomMd.length;
+
+      if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+        const range = sel.getRangeAt(0);
+        if (lineEl.contains(range.startContainer)) {
+          caretMdOffset = getMarkdownOffsetAtPoint(
+            lineEl,
+            range.startContainer,
+            range.startOffset
+          ).mdOffset;
+        } else {
+          const pt = getCaretPointFromCoords(lineEl.ownerDocument, position.x, position.y);
+          if (pt && lineEl.contains(pt.node)) {
+            caretMdOffset = getMarkdownOffsetAtPoint(lineEl, pt.node, pt.offset).mdOffset;
+          }
+        }
+      } else {
+        const pt = getCaretPointFromCoords(lineEl.ownerDocument, position.x, position.y);
+        if (pt && lineEl.contains(pt.node)) {
+          caretMdOffset = getMarkdownOffsetAtPoint(lineEl, pt.node, pt.offset).mdOffset;
+        }
+      }
+
+      const clamped = Math.max(0, Math.min(caretMdOffset, curDomMd.length));
+      const beforeDom = curDomMd.slice(0, clamped);
+      const afterDom = curDomMd.slice(clamped);
+      const beforeRaw = hasDomPrefix ? beforeDom : reconstructRawLine(block, beforeDom);
+      const canDropEmptyPrefix =
+        !hasDomPrefix && Boolean(block.prefix) && beforeDom === '' && afterDom === '';
+
+      pasteTarget = {
+        kind: 'range',
+        startLine: block.startLine,
+        endLine: block.endLine,
+        beforeRaw,
+        afterRaw: afterDom,
+        canDropEmptyPrefix,
+        fallbackFocusLine: block.startLine,
+        fallbackFocusOffset: beforeRaw.length,
+      };
+    } else {
+      pasteTarget = {
+        kind: 'after-block',
+        line: block.endLine,
+      };
     }
   }
 
@@ -233,5 +247,59 @@ export function buildBlockContextMenuState(
     selectedText: selectedText.trim() ? selectedText : undefined,
     singleLineSelection,
     linkTarget,
+    pasteTarget,
+    cutRange,
+  };
+}
+
+export function buildCanvasContextMenuState(
+  position: { x: number; y: number },
+  blocks: MarkdownBlock[],
+  editorMode: EditorMode,
+  container: HTMLDivElement | null,
+  lineElements: Map<number, HTMLDivElement>
+): Extract<EditorContextMenuState, { kind: 'canvas' }> {
+  const sel = window.getSelection();
+  let selectedText: string | undefined;
+  let cutRange: LiveCutRange | null = null;
+  let pasteTarget: LivePasteTarget = { kind: 'canvas-end' };
+
+  if (sel && sel.rangeCount > 0 && !sel.isCollapsed && container) {
+    const range = sel.getRangeAt(0);
+    if (
+      container.contains(range.startContainer) ||
+      container.contains(range.endContainer)
+    ) {
+      const resolved = resolveEditorSelection(range, container, blocks, lineElements, editorMode);
+      if (resolved && resolved.markdown.trim()) {
+        selectedText = resolved.markdown;
+        if (editorMode === 'live' && !resolved.useNativeCopy) {
+          cutRange = {
+            startLine: resolved.startBlock.startLine,
+            endLine: resolved.endBlock.endLine,
+            beforeRaw: resolved.beforeRaw,
+            afterRaw: resolved.afterRaw,
+          };
+          pasteTarget = {
+            kind: 'range',
+            startLine: resolved.startBlock.startLine,
+            endLine: resolved.endBlock.endLine,
+            beforeRaw: resolved.beforeRaw,
+            afterRaw: resolved.afterRaw,
+            canDropEmptyPrefix: resolved.canDropEmptyPrefix,
+            fallbackFocusLine: resolved.startBlock.startLine,
+            fallbackFocusOffset: resolved.beforeRaw.length,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    kind: 'canvas',
+    position,
+    selectedText,
+    pasteTarget,
+    cutRange,
   };
 }

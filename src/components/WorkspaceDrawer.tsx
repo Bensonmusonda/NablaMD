@@ -34,6 +34,11 @@ import {
   pickLocalDirectoryNative,
   supportsDirectoryPicker,
 } from '../lib/localDirectory';
+import {
+  compareNamesNatural,
+  sortDocumentsAlphabetically,
+  sortFoldersAlphabetically,
+} from '../lib/workspaceSort';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -162,12 +167,12 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({
   const suppressNextClickRef = useRef(false);
 
   const wsFolders = useMemo(
-    () => folders.filter((f) => f.workspaceId === activeWorkspaceId),
+    () => sortFoldersAlphabetically(folders.filter((f) => f.workspaceId === activeWorkspaceId)),
     [activeWorkspaceId, folders]
   );
 
   const wsDocs = useMemo(
-    () => documents.filter((d) => d.workspaceId === activeWorkspaceId),
+    () => sortDocumentsAlphabetically(documents.filter((d) => d.workspaceId === activeWorkspaceId)),
     [activeWorkspaceId, documents]
   );
 
@@ -350,28 +355,32 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({
     }
   };
 
-  const handleCreateSubmit = async (e: React.FormEvent) => {
+  const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const val = newItemName.trim();
     if (!val) return;
-    if (creatingType === 'workspace') {
-      await createWorkspace(val);
-      setWsDropdownOpen(false);
-    } else if (creatingType === 'folder') {
-      await createFolder(val, creatingParentFolderId);
-      if (creatingParentFolderId) {
-        setExpandedFolders((prev) => new Set(prev).add(creatingParentFolderId));
-      }
-    } else if (creatingType === 'doc') {
-      await createDocument(val, creatingParentFolderId);
-      if (creatingParentFolderId) {
-        setExpandedFolders((prev) => new Set(prev).add(creatingParentFolderId));
-      }
-      if (window.innerWidth < 1024) onClose();
-    }
+    const typeToCreate = creatingType;
+    const parentId = creatingParentFolderId;
+
     setCreatingType(null);
     setNewItemName('');
     setCreatingParentFolderId('');
+
+    if (typeToCreate === 'workspace') {
+      setWsDropdownOpen(false);
+      void createWorkspace(val);
+    } else if (typeToCreate === 'folder') {
+      if (parentId) {
+        setExpandedFolders((prev) => new Set(prev).add(parentId));
+      }
+      void createFolder(val, parentId);
+    } else if (typeToCreate === 'doc') {
+      if (parentId) {
+        setExpandedFolders((prev) => new Set(prev).add(parentId));
+      }
+      if (window.innerWidth < 1024) onClose();
+      void createDocument(val, parentId);
+    }
   };
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
@@ -699,7 +708,7 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({
     const walk = (parentId: string, depth: number) => {
       const children = wsFolders
         .filter((f) => f.parentFolderId === parentId && !blocked.has(f.id))
-        .sort((a, b) => a.name.localeCompare(b.name));
+        .sort((a, b) => compareNamesNatural(a.name, b.name) || a.id.localeCompare(b.id));
       for (const child of children) {
         flattened.push({ id: child.id, name: child.name, depth });
         walk(child.id, depth + 1);

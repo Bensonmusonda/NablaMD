@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import {
+  getDomPointAtMarkdownOffset,
   getMarkdownCaretInfo,
   getMarkdownOffsetAtPoint,
   serializeInlineDomToMarkdown,
 } from '../../lib/inlineDom';
 import { MarkdownBlock } from '../../lib/markdownEngine';
+import { resolveEditorSelection } from '../../lib/selectionMarkdown';
 import { EditorMode } from '../../types/folio';
 import { getCaretPointFromCoords, reconstructRawLine } from './editorUtils';
 
@@ -24,6 +26,141 @@ interface UseLiveBlockInteractionOptions {
   replaceLines: (startLine: number, endLine: number, replacementText: string) => void;
   focusBlockAt: (line: number, rawOffset: number) => void;
   selectAll: () => void;
+}
+
+type SelectionWithModify = Selection & {
+  modify?: (alter: string, direction: string, granularity: string) => void;
+};
+
+function isAtomicBlock(block: MarkdownBlock | undefined): boolean {
+  if (!block) return false;
+  return (
+    block.type === 'frontmatter' ||
+    block.type === 'code' ||
+    block.type === 'math-block' ||
+    block.type === 'table' ||
+    block.type === 'hr' ||
+    block.type === 'image'
+  );
+}
+
+function findAdjacentNavigableBlock(
+  blocks: MarkdownBlock[],
+  fromIdx: number,
+  dir: -1 | 1,
+  lineElements: Map<number, HTMLDivElement>
+): MarkdownBlock | null {
+  for (let i = fromIdx + dir; i >= 0 && i < blocks.length; i += dir) {
+    const candidate = blocks[i];
+    if (lineElements.has(candidate.startLine) || candidate.type === 'hr') {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function getCaretVisualInfo(
+  el: HTMLDivElement,
+  mdOffset: number,
+  textLen: number
+): {
+  isOnFirstVisualLine: boolean;
+  isOnLastVisualLine: boolean;
+  caretX: number;
+} {
+  const elRect = el.getBoundingClientRect();
+  const cs = window.getComputedStyle(el);
+  const parsedLineHeight = parseFloat(cs.lineHeight);
+  const fontSize = parseFloat(cs.fontSize) || 16;
+  const lineHeight = Number.isFinite(parsedLineHeight) ? parsedLineHeight : fontSize * 1.5;
+  const padTop = parseFloat(cs.paddingTop) || 0;
+  const padBottom = parseFloat(cs.paddingBottom) || 0;
+
+  if (textLen === 0 || elRect.height <= lineHeight * 1.45 + padTop + padBottom) {
+    let caretX = elRect.left;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0).cloneRange();
+      range.collapse(false);
+      const rects = range.getClientRects();
+      const rect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+      if (rect && (rect.height > 0 || rect.left > 0)) {
+        caretX = rect.left;
+      }
+    }
+    return {
+      isOnFirstVisualLine: true,
+      isOnLastVisualLine: true,
+      caretX,
+    };
+  }
+
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount > 0) {
+    const focusRange = el.ownerDocument.createRange();
+    if (sel.focusNode && el.contains(sel.focusNode)) {
+      try {
+        focusRange.setStart(sel.focusNode, sel.focusOffset);
+        focusRange.collapse(true);
+      } catch {
+        focusRange.setStart(el, 0);
+        focusRange.collapse(true);
+      }
+    } else {
+      const r = sel.getRangeAt(0);
+      focusRange.setStart(r.endContainer, r.endOffset);
+      focusRange.collapse(true);
+    }
+
+    const rects = focusRange.getClientRects();
+    let rect: DOMRect | null = rects.length > 0 ? rects[rects.length - 1] : null;
+    if (!rect || (rect.height === 0 && rect.top === 0 && rect.left === 0)) {
+      const bounding = focusRange.getBoundingClientRect();
+      if (bounding && (bounding.height > 0 || bounding.top > 0 || bounding.left > 0)) {
+        rect = bounding;
+      }
+    }
+
+    if (rect && (rect.height > 0 || rect.top > 0)) {
+      const topDist = rect.top - (elRect.top + padTop);
+      const bottomDist = elRect.bottom - padBottom - rect.bottom;
+      return {
+        isOnFirstVisualLine: topDist < lineHeight * 0.75,
+        isOnLastVisualLine: bottomDist < lineHeight * 0.75,
+        caretX: rect.left,
+      };
+    }
+  }
+
+  return {
+    isOnFirstVisualLine: mdOffset === 0,
+    isOnLastVisualLine: mdOffset >= textLen,
+    caretX: mdOffset === 0 ? elRect.left : elRect.right,
+  };
+}
+
+function computeTargetInlineOffsetForX(
+  targetBlock: MarkdownBlock,
+  targetEl: HTMLDivElement | undefined,
+  caretX: number,
+  enterFromTop: boolean
+): number {
+  if (!targetEl || targetBlock.content.length === 0) {
+    return enterFromTop ? 0 : targetBlock.content.length;
+  }
+  const rect = targetEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    return enterFromTop ? 0 : targetBlock.content.length;
+  }
+  const probeY = enterFromTop
+    ? rect.top + Math.min(10, rect.height / 2)
+    : rect.bottom - Math.min(10, rect.height / 2);
+  const probeX = Math.max(rect.left + 1, Math.min(caretX, rect.right - 1));
+  const pt = getCaretPointFromCoords(targetEl.ownerDocument, probeX, probeY);
+  if (pt && targetEl.contains(pt.node)) {
+    return getMarkdownOffsetAtPoint(targetEl, pt.node, pt.offset).mdOffset;
+  }
+  return enterFromTop ? 0 : targetBlock.content.length;
 }
 
 export function useLiveBlockInteraction({
@@ -78,10 +215,15 @@ export function useLiveBlockInteraction({
       }
 
       const el = e.currentTarget;
+      const sel = window.getSelection();
+      const isCollapsed = !sel || sel.rangeCount === 0 || sel.isCollapsed;
       const { mdOffset } = getMarkdownCaretInfo(el);
       const curText = serializeInlineDomToMarkdown(el);
       const prefixLen = showEditablePrefix ? block.prefix?.length || 0 : 0;
+      const isCallout =
+        block.type === 'plugin-block' && block.pluginMatch?.plugin.templateType === 'callout';
 
+      // Horizontal rule shortcut on Enter
       if (
         e.key === 'Enter' &&
         !e.shiftKey &&
@@ -107,6 +249,7 @@ export function useLiveBlockInteraction({
         return;
       }
 
+      // Fenced code / display math shortcut on Enter
       if (e.key === 'Enter' && !e.shiftKey && block.type === 'paragraph') {
         const fenceStart = curText.match(/^```([a-zA-Z0-9_-]*)$/);
         if (fenceStart) {
@@ -135,7 +278,8 @@ export function useLiveBlockInteraction({
         }
       }
 
-      if (e.key === 'Enter' && !e.shiftKey) {
+      // Enter & Shift+Enter (intercept Shift+Enter too so browser never inserts a phantom <br>)
+      if (e.key === 'Enter') {
         e.preventDefault();
 
         if (prefixLen > 0 && mdOffset < prefixLen) {
@@ -154,6 +298,7 @@ export function useLiveBlockInteraction({
         const afterMd = contentText.slice(contentOffset);
 
         if (
+          !e.shiftKey &&
           (block.type === 'task' ||
             block.type === 'bullet' ||
             block.type === 'ordered' ||
@@ -166,14 +311,19 @@ export function useLiveBlockInteraction({
         }
 
         let nextLinePrefix = '';
-        if (block.type === 'task') {
+        if (e.shiftKey) {
+          // Soft continuation line: stay inside quote/callout card, do not repeat list bullets/numbers
+          if (block.type === 'blockquote' || isCallout) {
+            nextLinePrefix = '> ';
+          }
+        } else if (block.type === 'task') {
           nextLinePrefix = `${'  '.repeat(block.indent || 0)}- [ ] `;
         } else if (block.type === 'bullet') {
           nextLinePrefix = `${'  '.repeat(block.indent || 0)}- `;
         } else if (block.type === 'ordered') {
           const num = parseInt(block.orderedMarker || '1', 10) || 1;
           nextLinePrefix = `${'  '.repeat(block.indent || 0)}${num + 1}. `;
-        } else if (block.type === 'blockquote') {
+        } else if (block.type === 'blockquote' || isCallout) {
           nextLinePrefix = '> ';
         }
 
@@ -204,19 +354,11 @@ export function useLiveBlockInteraction({
         return;
       }
 
-      // Only merge with previous line when at offset 0 of the line (not inside editable prefix)
-      if (e.key === 'Backspace' && mdOffset === 0) {
+      // Backspace at offset 0 (ONLY when selection is collapsed so highlighted text starting at col 0 deletes normally)
+      if (e.key === 'Backspace' && isCollapsed && mdOffset === 0) {
         if (blockIdx > 0) {
           const prevBlock = blocks[blockIdx - 1];
-          if (
-            prevBlock &&
-            prevBlock.type !== 'frontmatter' &&
-            prevBlock.type !== 'code' &&
-            prevBlock.type !== 'math-block' &&
-            prevBlock.type !== 'table' &&
-            prevBlock.type !== 'hr' &&
-            prevBlock.type !== 'image'
-          ) {
+          if (prevBlock && !isAtomicBlock(prevBlock)) {
             e.preventDefault();
             const prevRawLen = prevBlock.raw.length;
             const merged = `${prevBlock.raw}${curText}`;
@@ -224,29 +366,192 @@ export function useLiveBlockInteraction({
             lines.splice(prevBlock.startLine, 2, merged);
             onChangeContent(docId, lines.join('\n'));
             focusBlockAt(prevBlock.startLine, prevRawLen);
+          } else if (prevBlock && isAtomicBlock(prevBlock)) {
+            if (block.type === 'empty' && curText === '') {
+              e.preventDefault();
+              const lines = docContent.split('\n');
+              lines.splice(block.startLine, 1);
+              onChangeContent(docId, lines.join('\n'));
+              const fallbackPrev = findAdjacentNavigableBlock(
+                blocks,
+                blockIdx,
+                -1,
+                lineElementsRef.current
+              );
+              if (fallbackPrev) {
+                focusBlockAt(fallbackPrev.startLine, fallbackPrev.raw.length);
+              } else {
+                setFocusedLine(null);
+                setFocusedRawOffset(null);
+              }
+            } else if (prevBlock.type === 'hr') {
+              e.preventDefault();
+              focusBlockAt(prevBlock.startLine, prevBlock.raw.length);
+            }
           }
         }
         return;
       }
 
-      if (e.key === 'ArrowUp' && mdOffset === 0 && blockIdx > 0) {
-        const prev = blocks[blockIdx - 1];
-        if (prev && (lineElementsRef.current.has(prev.startLine) || prev.type === 'hr')) {
-          e.preventDefault();
-          focusBlockAt(prev.startLine, prev.raw.length);
-        }
-      } else if (e.key === 'ArrowDown') {
-        if (mdOffset >= curText.length && blockIdx < blocks.length - 1) {
-          const next = blocks[blockIdx + 1];
-          if (next && (lineElementsRef.current.has(next.startLine) || next.type === 'hr')) {
+      // Forward Delete at end of line (collapsed selection)
+      if (e.key === 'Delete' && isCollapsed && mdOffset >= curText.length) {
+        if (blockIdx < blocks.length - 1) {
+          const nextBlock = blocks[blockIdx + 1];
+          const curRaw = showEditablePrefix ? curText : reconstructRawLine(block, curText);
+          if (nextBlock && !isAtomicBlock(nextBlock)) {
             e.preventDefault();
-            focusBlockAt(next.startLine, next.prefix?.length || 0);
+            const merged = `${curRaw}${nextBlock.raw}`;
+            const lines = docContent.split('\n');
+            lines.splice(block.startLine, 2, merged);
+            onChangeContent(docId, lines.join('\n'));
+            focusBlockAt(block.startLine, curRaw.length);
+          } else if (nextBlock && isAtomicBlock(nextBlock)) {
+            if (block.type === 'empty' && curRaw === '') {
+              e.preventDefault();
+              const lines = docContent.split('\n');
+              lines.splice(block.startLine, 1);
+              onChangeContent(docId, lines.join('\n'));
+              if (nextBlock.type === 'hr') {
+                focusBlockAt(block.startLine, 0);
+              } else {
+                const fallbackPrev = findAdjacentNavigableBlock(
+                  blocks,
+                  blockIdx,
+                  -1,
+                  lineElementsRef.current
+                );
+                if (fallbackPrev) {
+                  focusBlockAt(fallbackPrev.startLine, fallbackPrev.raw.length);
+                } else {
+                  setFocusedLine(null);
+                  setFocusedRawOffset(null);
+                }
+              }
+            } else if (nextBlock.type === 'hr') {
+              e.preventDefault();
+              focusBlockAt(nextBlock.startLine, 0);
+            }
           }
         }
+        return;
+      }
+
+      // Arrow navigation & Shift+Arrow cross-block selection
+      const isArrow =
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight';
+
+      if (isArrow && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const focusMdOffset =
+          sel && sel.focusNode && el.contains(sel.focusNode)
+            ? getMarkdownOffsetAtPoint(el, sel.focusNode, sel.focusOffset).mdOffset
+            : mdOffset;
+        const visual =
+          e.key === 'ArrowUp' || e.key === 'ArrowDown'
+            ? getCaretVisualInfo(el, focusMdOffset, curText.length)
+            : null;
+
+        const atPrevBoundary =
+          (e.key === 'ArrowUp' && Boolean(visual?.isOnFirstVisualLine)) ||
+          (e.key === 'ArrowLeft' && focusMdOffset === 0);
+        const atNextBoundary =
+          (e.key === 'ArrowDown' && Boolean(visual?.isOnLastVisualLine)) ||
+          (e.key === 'ArrowRight' && focusMdOffset >= curText.length);
+
+        if (!atPrevBoundary && !atNextBoundary) {
+          return;
+        }
+
+        const dir: -1 | 1 = atPrevBoundary ? -1 : 1;
+        const targetBlock = findAdjacentNavigableBlock(
+          blocks,
+          blockIdx,
+          dir,
+          lineElementsRef.current
+        );
+        if (!targetBlock) return;
+
+        // Shift+Arrow crossing line boundary -> transition to cross-block DOM selection
+        if (e.shiftKey) {
+          const targetEl = lineElementsRef.current.get(targetBlock.startLine);
+          const container = blocksContainerRef.current;
+          if (!targetEl || !container) return;
+
+          e.preventDefault();
+
+          const anchorDomMdOffset =
+            sel && sel.anchorNode && el.contains(sel.anchorNode)
+              ? getMarkdownOffsetAtPoint(el, sel.anchorNode, sel.anchorOffset).mdOffset
+              : mdOffset;
+          const anchorInlineOffset = Math.max(0, anchorDomMdOffset - prefixLen);
+          const anchorLine = block.startLine;
+
+          let targetInlineOffset: number;
+          if (e.key === 'ArrowLeft') {
+            targetInlineOffset = targetBlock.content.length;
+          } else if (e.key === 'ArrowRight') {
+            targetInlineOffset = 0;
+          } else {
+            targetInlineOffset = computeTargetInlineOffsetForX(
+              targetBlock,
+              targetEl,
+              visual?.caretX ?? el.getBoundingClientRect().left,
+              dir === 1
+            );
+          }
+
+          setFocusedLine(null);
+          setFocusedRawOffset(null);
+          el.blur();
+          container.focus({ preventScroll: true });
+
+          requestAnimationFrame(() => {
+            const liveAnchorEl = lineElementsRef.current.get(anchorLine);
+            const liveTargetEl = lineElementsRef.current.get(targetBlock.startLine);
+            const liveSel = window.getSelection();
+            if (!liveAnchorEl || !liveTargetEl || !liveSel) return;
+            const anchorPt = getDomPointAtMarkdownOffset(liveAnchorEl, anchorInlineOffset);
+            const focusPt = getDomPointAtMarkdownOffset(liveTargetEl, targetInlineOffset);
+            liveSel.setBaseAndExtent(anchorPt.node, anchorPt.offset, focusPt.node, focusPt.offset);
+          });
+          return;
+        }
+
+        // Plain arrow key (collapsed) crossing to adjacent line
+        if (!isCollapsed) return;
+
+        e.preventDefault();
+        if (targetBlock.type === 'hr') {
+          focusBlockAt(targetBlock.startLine, dir === -1 ? targetBlock.raw.length : 0);
+          return;
+        }
+
+        if (e.key === 'ArrowLeft') {
+          focusBlockAt(targetBlock.startLine, targetBlock.raw.length);
+          return;
+        }
+
+        if (e.key === 'ArrowRight') {
+          focusBlockAt(targetBlock.startLine, targetBlock.prefix?.length || 0);
+          return;
+        }
+
+        const targetEl = lineElementsRef.current.get(targetBlock.startLine);
+        const targetInlineOffset = computeTargetInlineOffsetForX(
+          targetBlock,
+          targetEl,
+          visual?.caretX ?? el.getBoundingClientRect().left,
+          dir === 1
+        );
+        const targetPrefixLen = targetBlock.prefix?.length || 0;
+        focusBlockAt(targetBlock.startLine, targetPrefixLen + targetInlineOffset);
       }
     },
     [
       blocks,
+      blocksContainerRef,
       docContent,
       docId,
       focusBlockAt,
@@ -361,7 +666,7 @@ export function useLiveBlockInteraction({
       }
       if (focusedLine !== null) return;
 
-      const sel = window.getSelection();
+      const sel = window.getSelection() as SelectionWithModify | null;
       const container = blocksContainerRef.current;
       if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !container) return;
 
@@ -373,6 +678,76 @@ export function useLiveBlockInteraction({
         return;
       }
 
+      // Shift+Arrow while a cross-block selection is active: continue extending inside container
+      const isArrow =
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight';
+
+      if (isArrow && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.shiftKey && typeof sel.modify === 'function') {
+          e.preventDefault();
+          const prevAnchorNode = sel.anchorNode;
+          const prevAnchorOffset = sel.anchorOffset;
+          const prevFocusNode = sel.focusNode;
+          const prevFocusOffset = sel.focusOffset;
+
+          const direction =
+            e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? 'backward' : 'forward';
+          const granularity =
+            e.key === 'ArrowLeft' || e.key === 'ArrowRight' ? 'character' : 'line';
+
+          sel.modify('extend', direction, granularity);
+
+          if (
+            sel.focusNode &&
+            !container.contains(sel.focusNode) &&
+            prevAnchorNode &&
+            prevFocusNode
+          ) {
+            sel.setBaseAndExtent(
+              prevAnchorNode,
+              prevAnchorOffset,
+              prevFocusNode,
+              prevFocusOffset
+            );
+          }
+          return;
+        }
+
+        // Plain arrow key collapses cross-block selection into the edge block
+        if (!e.shiftKey) {
+          const edgeNode =
+            e.key === 'ArrowLeft' || e.key === 'ArrowUp'
+              ? range.startContainer
+              : range.endContainer;
+          const edgeOffset =
+            e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? range.startOffset : range.endOffset;
+          const edgeWrap = (
+            edgeNode.nodeType === Node.ELEMENT_NODE
+              ? (edgeNode as HTMLElement)
+              : edgeNode.parentElement
+          )?.closest('[data-block-start]') as HTMLElement | null;
+          if (edgeWrap) {
+            const lineNum = Number(edgeWrap.getAttribute('data-block-start'));
+            const edgeBlock = blocks.find((b) => b.startLine === lineNum);
+            const edgeInlineEl = lineElementsRef.current.get(lineNum);
+            if (edgeBlock && edgeInlineEl) {
+              e.preventDefault();
+              let inlineOff =
+                e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? 0 : edgeBlock.content.length;
+              if (edgeInlineEl.contains(edgeNode)) {
+                inlineOff = getMarkdownOffsetAtPoint(edgeInlineEl, edgeNode, edgeOffset).mdOffset;
+              }
+              sel.removeAllRanges();
+              focusBlockAt(edgeBlock.startLine, (edgeBlock.prefix?.length || 0) + inlineOff);
+              return;
+            }
+          }
+        }
+      }
+
       const isDelete = e.key === 'Backspace' || e.key === 'Delete';
       const isCut =
         (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'x';
@@ -381,73 +756,41 @@ export function useLiveBlockInteraction({
       if (!isDelete && !isCut && !isPrintable) return;
       e.preventDefault();
 
+      const resolved = resolveEditorSelection(
+        range,
+        container,
+        blocks,
+        lineElementsRef.current,
+        editorMode
+      );
+
       if (isCut) {
-        void navigator.clipboard?.writeText(sel.toString());
+        const cutText = resolved?.markdown || sel.toString();
+        void navigator.clipboard?.writeText(cutText);
       }
 
       const insertChar = isPrintable ? e.key : '';
-      const startWrap = (
-        range.startContainer.nodeType === Node.ELEMENT_NODE
-          ? (range.startContainer as HTMLElement)
-          : range.startContainer.parentElement
-      )?.closest('[data-block-start]') as HTMLElement | null;
-      const endWrap = (
-        range.endContainer.nodeType === Node.ELEMENT_NODE
-          ? (range.endContainer as HTMLElement)
-          : range.endContainer.parentElement
-      )?.closest('[data-block-start]') as HTMLElement | null;
 
-      if (!startWrap || !endWrap) {
+      if (!resolved) {
         onChangeContent(docId, insertChar);
+        sel.removeAllRanges();
         focusBlockAt(0, insertChar.length);
         return;
       }
 
-      const sLine = Number(startWrap.getAttribute('data-block-start'));
-      const eEndLine = Number(endWrap.getAttribute('data-block-end'));
-      const startBlock = blocks.find((b) => b.startLine === sLine);
-      const endBlock = blocks.find((b) => b.endLine === eEndLine);
-
-      if (!startBlock || !endBlock) {
-        onChangeContent(docId, insertChar);
-        focusBlockAt(0, insertChar.length);
-        return;
-      }
-
-      const startInlineEl = lineElementsRef.current.get(startBlock.startLine);
-      const endInlineEl = lineElementsRef.current.get(endBlock.startLine);
-
-      let beforeText = '';
-      if (startInlineEl && startInlineEl.contains(range.startContainer)) {
-        const { mdOffset } = getMarkdownOffsetAtPoint(
-          startInlineEl,
-          range.startContainer,
-          range.startOffset
-        );
-        beforeText = startBlock.content.slice(0, mdOffset);
-      }
-
-      let afterText = '';
-      if (endInlineEl && endInlineEl.contains(range.endContainer)) {
-        const { mdOffset } = getMarkdownOffsetAtPoint(
-          endInlineEl,
-          range.endContainer,
-          range.endOffset
-        );
-        afterText = endBlock.content.slice(mdOffset);
-      }
-
-      const prefix = startBlock.prefix || '';
-      const replacementRaw = `${prefix}${beforeText}${insertChar}${afterText}`;
+      const replacementRaw = `${resolved.beforeRaw}${insertChar}${resolved.afterRaw}`;
       const lines = docContent.split('\n');
       lines.splice(
-        startBlock.startLine,
-        endBlock.endLine - startBlock.startLine + 1,
+        resolved.startBlock.startLine,
+        resolved.endBlock.endLine - resolved.startBlock.startLine + 1,
         replacementRaw
       );
       onChangeContent(docId, lines.join('\n'));
       sel.removeAllRanges();
-      focusBlockAt(startBlock.startLine, prefix.length + beforeText.length + insertChar.length);
+      focusBlockAt(
+        resolved.startBlock.startLine,
+        resolved.beforeRaw.length + insertChar.length
+      );
     },
     [
       blocks,

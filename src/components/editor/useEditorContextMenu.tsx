@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Bold,
   CheckSquare,
+  ClipboardPaste,
   Code,
   Code2,
   Copy,
@@ -24,6 +25,7 @@ import {
   Pilcrow,
   Plus,
   Quote,
+  Scissors,
   Sigma,
   SlidersHorizontal,
   Table2,
@@ -31,10 +33,16 @@ import {
   Type,
 } from 'lucide-react';
 import { MarkdownBlock } from '../../lib/markdownEngine';
+import { sanitizeHref } from '../../lib/pluginEngine';
 import { EditorMode } from '../../types/folio';
 import { AiAssistantIcon } from '../AiAssistantIcon';
 import { ContextMenuItem } from '../ContextMenu';
-import { EditorContextMenuState, EditorSelectionSnapshot } from './types';
+import {
+  EditorContextMenuState,
+  EditorSelectionSnapshot,
+  LiveCutRange,
+  LivePasteTarget,
+} from './types';
 
 interface UseEditorContextMenuOptions {
   docId: string;
@@ -54,6 +62,8 @@ interface UseEditorContextMenuOptions {
   insertMathAtEnd: () => void;
   insertDividerAtEnd: () => void;
   onOpenInsertImage: () => void;
+  onCutSelection?: (markdown: string, cutRange: LiveCutRange) => void;
+  onPasteFromContextMenu?: (target: LivePasteTarget) => void;
   onWikiLinkClick: (target: string) => void;
   onShowToast?: (msg: string) => void;
   onAskAiSelection?: (snapshot: EditorSelectionSnapshot) => void;
@@ -77,6 +87,8 @@ export function useEditorContextMenu({
   insertMathAtEnd,
   insertDividerAtEnd,
   onOpenInsertImage,
+  onCutSelection,
+  onPasteFromContextMenu,
   onWikiLinkClick,
   onShowToast,
   onAskAiSelection,
@@ -86,11 +98,46 @@ export function useEditorContextMenu({
 
     if (editorContextMenu.kind === 'canvas') {
       if (editorMode !== 'live') return [];
-      const items: ContextMenuItem[] = [
+      const items: ContextMenuItem[] = [];
+
+      if (editorContextMenu.selectedText) {
+        if (editorContextMenu.cutRange && onCutSelection) {
+          const cutText = editorContextMenu.selectedText;
+          const cutRange = editorContextMenu.cutRange;
+          items.push({
+            id: 'canvas-cut',
+            label: 'Cut Selection',
+            icon: <Scissors className="w-3.5 h-3.5" />,
+            onSelect: () => onCutSelection(cutText, cutRange),
+          });
+        }
+        items.push({
+          id: 'canvas-copy',
+          label: 'Copy Selection',
+          icon: <Copy className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            void navigator.clipboard?.writeText(editorContextMenu.selectedText || '');
+            onShowToast?.('Selection copied');
+          },
+        });
+      }
+
+      if (onPasteFromContextMenu) {
+        const target = editorContextMenu.pasteTarget ?? { kind: 'canvas-end' };
+        items.push({
+          id: 'canvas-paste',
+          label: 'Paste',
+          icon: <ClipboardPaste className="w-3.5 h-3.5" />,
+          onSelect: () => onPasteFromContextMenu(target),
+        });
+      }
+
+      items.push(
         {
           id: 'canvas-image',
           label: 'Insert Image',
           icon: <ImagePlus className="w-3.5 h-3.5" />,
+          separatorBefore: items.length > 0,
           onSelect: onOpenInsertImage,
         },
         {
@@ -116,8 +163,8 @@ export function useEditorContextMenu({
           label: 'Insert Divider',
           icon: <Minus className="w-3.5 h-3.5" />,
           onSelect: insertDividerAtEnd,
-        },
-      ];
+        }
+      );
       if (blocks[0]?.type !== 'frontmatter') {
         items.push({
           id: 'canvas-properties',
@@ -185,7 +232,10 @@ export function useEditorContextMenu({
             label: 'Open Link',
             icon: <ExternalLink className="w-3.5 h-3.5" />,
             onSelect: () => {
-              window.open(lt.href, '_blank', 'noopener,noreferrer');
+              const safeUrl = sanitizeHref(lt.href);
+              if (safeUrl) {
+                window.open(safeUrl, '_blank', 'noopener,noreferrer');
+              }
             },
           },
           {
@@ -246,16 +296,41 @@ export function useEditorContextMenu({
         });
       }
 
+      if (isLive && editorContextMenu.cutRange && onCutSelection) {
+        const cutText = editorContextMenu.selectedText;
+        const cutRange = editorContextMenu.cutRange;
+        items.push({
+          id: 'sel-cut',
+          label: 'Cut Selection',
+          icon: <Scissors className="w-3.5 h-3.5" />,
+          separatorBefore: !onAskAiSelection && items.length > 0,
+          onSelect: () => onCutSelection(cutText, cutRange),
+        });
+      }
+
       items.push({
         id: 'sel-copy',
         label: 'Copy Selection',
         icon: <Copy className="w-3.5 h-3.5" />,
-        separatorBefore: !onAskAiSelection && items.length > 0,
+        separatorBefore:
+          !onAskAiSelection &&
+          !(isLive && editorContextMenu.cutRange && onCutSelection) &&
+          items.length > 0,
         onSelect: () => {
           void navigator.clipboard?.writeText(editorContextMenu.selectedText || '');
           onShowToast?.('Selection copied');
         },
       });
+
+      if (isLive && editorContextMenu.pasteTarget && onPasteFromContextMenu) {
+        const target = editorContextMenu.pasteTarget;
+        items.push({
+          id: 'sel-paste',
+          label: 'Paste',
+          icon: <ClipboardPaste className="w-3.5 h-3.5" />,
+          onSelect: () => onPasteFromContextMenu(target),
+        });
+      }
 
       const singleSel = editorContextMenu.singleLineSelection;
       if (isLive && singleSel) {
@@ -318,6 +393,15 @@ export function useEditorContextMenu({
           ],
         });
       }
+    } else if (isLive && editorContextMenu.pasteTarget && onPasteFromContextMenu) {
+      const target = editorContextMenu.pasteTarget;
+      items.push({
+        id: 'block-paste',
+        label: 'Paste',
+        icon: <ClipboardPaste className="w-3.5 h-3.5" />,
+        separatorBefore: items.length > 0,
+        onSelect: () => onPasteFromContextMenu(target),
+      });
     }
 
     if (block.type === 'hr') {
@@ -541,7 +625,9 @@ export function useEditorContextMenu({
     moveBlock,
     onAskAiSelection,
     onChangeContent,
+    onCutSelection,
     onOpenInsertImage,
+    onPasteFromContextMenu,
     onShowToast,
     onWikiLinkClick,
     replaceLines,

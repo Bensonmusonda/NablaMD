@@ -32,7 +32,7 @@ export const BUILTIN_PLUGINS: Omit<SyntaxPlugin, 'ownerId' | 'createdAt' | 'upda
     name: 'Callout Admonitions',
     description: 'Render structured callouts with > [!NOTE] or > [!TIP] prefixes.',
     scope: 'block',
-    pattern: '^>\\s*\\[!(NOTE|TIP|WARN|IDEA)\\]\\s*(.+)$',
+    pattern: '^>\\s*\\[!(NOTE|TIP|WARN|IDEA)\\]\\s*(.*)$',
     flags: 'i',
     templateType: 'callout',
     accentColor: 'blue',

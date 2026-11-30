@@ -1,4 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import '@fontsource/roboto/latin-400.css';
+import '@fontsource/roboto/latin-400-italic.css';
+import '@fontsource/roboto/latin-500.css';
+import '@fontsource/roboto/latin-700.css';
 import {
   ArrowLeft,
   Bold,
@@ -54,6 +58,7 @@ import { FolioProvider, useFolio } from './context/FolioContext';
 import { useAutoVersionSnapshot } from './hooks/useAutoVersionSnapshot';
 import { usePlan } from './hooks/usePlan';
 import { usePWAInstall } from './hooks/usePWAInstall';
+import { useVisualViewportKeyboard } from './hooks/useVisualViewportKeyboard';
 import { downloadLatexFile } from './lib/latexExport';
 import { downloadMarkdownFile } from './lib/localDirectory';
 import { createNoteVersionSnapshot, VersionApiError } from './lib/noteVersions';
@@ -213,6 +218,7 @@ function FolioWorkspaceShell() {
   const [proPromptFeature, setProPromptFeature] = useState<string | null>(null);
   const { isOnline } = usePWAInstall();
   const { canUse, getLimit, sharesEnabled } = usePlan();
+  const { isKeyboardOpen, shellStyle } = useVisualViewportKeyboard();
 
   const handleOpenShare = React.useCallback(() => {
     if (!activeDocument || !sharesEnabled) return;
@@ -523,7 +529,10 @@ function FolioWorkspaceShell() {
   ]);
 
   return (
-    <div className="nabla-app-shell h-full min-h-[100dvh] w-full flex overflow-hidden bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]">
+    <div
+      style={shellStyle}
+      className="nabla-app-shell h-full w-full flex overflow-hidden bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]"
+    >
       {/* Left Directory Sidebar / Mobile Slide-Over Drawer */}
       <WorkspaceDrawer
         isOpen={drawerOpen}
@@ -725,7 +734,11 @@ function FolioWorkspaceShell() {
         {!focusMode && activeDocument && (
           <div
             className={`print:hidden absolute right-4 z-30 flex flex-col items-center gap-2 ${
-              editorMode !== 'read' ? 'bottom-14 sm:bottom-14' : 'bottom-5'
+              editorMode !== 'read'
+                ? isKeyboardOpen
+                  ? 'bottom-14'
+                  : 'bottom-[calc(3.5rem+env(safe-area-inset-bottom))] sm:bottom-14'
+                : 'bottom-[max(1.25rem,env(safe-area-inset-bottom))]'
             }`}
           >
             {canGoBack && (
@@ -775,7 +788,11 @@ function FolioWorkspaceShell() {
 
         {/* Compact Bottom Formatting Strip */}
         {!focusMode && editorMode !== 'read' && (
-          <footer className="print:hidden min-h-11 shrink-0 border-t border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] px-2 sm:px-4 pt-0.5 pb-[max(0.125rem,env(safe-area-inset-bottom))] flex items-center">
+          <footer
+            className={`print:hidden min-h-11 shrink-0 border-t border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#262932] bg-[#FAFAFA] sepia:bg-[#F5EFE2] dark:bg-[#0E0F12] px-2 sm:px-4 pt-0.5 flex items-center ${
+              isKeyboardOpen ? 'pb-1' : 'pb-[max(0.125rem,env(safe-area-inset-bottom))]'
+            }`}
+          >
             <div className="flex-1 min-w-0 flex items-center justify-start sm:justify-center gap-1 overflow-x-auto no-scrollbar">
               {QUICK_SNIPPETS.map((item) => (
                 <button
@@ -931,7 +948,7 @@ function FolioWorkspaceShell() {
         <div
           role="status"
           aria-live="polite"
-          className="print:hidden fixed bottom-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#EDEDEC] text-white dark:text-[#0E0F12] text-xs font-medium shadow-lg whitespace-nowrap"
+          className="print:hidden fixed bottom-[calc(3.5rem+var(--nabla-keyboard-offset,0px))] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#171717] sepia:bg-[#2C2218] dark:bg-[#EDEDEC] text-white dark:text-[#0E0F12] text-xs font-medium shadow-lg whitespace-nowrap"
         >
           {toastMessage}
         </div>

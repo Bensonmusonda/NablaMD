@@ -86,6 +86,8 @@ function renderPluginNode(
   onWikiLinkClick?: (target: string) => void
 ): React.ReactNode {
   const captured = groups[0] ?? fullMatch;
+  const capPos = fullMatch.indexOf(captured);
+  const prefixLen = capPos >= 0 ? capPos : 0;
   const styles = PLUGIN_ACCENT_STYLES[plugin.accentColor] || PLUGIN_ACCENT_STYLES.blue;
 
   switch (plugin.templateType) {
@@ -94,6 +96,10 @@ function renderPluginNode(
         <button
           key={key}
           type="button"
+          data-md="plugin"
+          data-template="wikilink"
+          data-raw={fullMatch}
+          data-prefix-len={String(prefixLen)}
           onClick={(e) => {
             e.stopPropagation();
             onWikiLinkClick?.(captured);
@@ -109,6 +115,10 @@ function renderPluginNode(
       return (
         <mark
           key={key}
+          data-md="plugin"
+          data-template="highlight"
+          data-raw={fullMatch}
+          data-prefix-len={String(prefixLen)}
           className={`px-1 py-0.5 rounded-sm font-normal ${styles.highlightBg}`}
         >
           {plugin.labelPrefix ? `${plugin.labelPrefix} ` : ''}
@@ -122,6 +132,10 @@ function renderPluginNode(
         return (
           <span
             key={key}
+            data-md="plugin"
+            data-template="math"
+            data-raw={fullMatch}
+            data-prefix-len={String(prefixLen)}
             className="nabla-inline-math px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]"
             dangerouslySetInnerHTML={{ __html: html }}
           />
@@ -130,6 +144,10 @@ function renderPluginNode(
       return (
         <span
           key={key}
+          data-md="plugin"
+          data-template="math"
+          data-raw={fullMatch}
+          data-prefix-len={String(prefixLen)}
           className={`font-serif italic px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] ${styles.accentText}`}
         >
           {formatMathText(captured)}
@@ -141,6 +159,10 @@ function renderPluginNode(
       return (
         <span
           key={key}
+          data-md="plugin"
+          data-template="underline"
+          data-raw={fullMatch}
+          data-prefix-len={String(prefixLen)}
           className={`underline decoration-2 underline-offset-4 ${styles.accentText}`}
         >
           {plugin.labelPrefix ? `${plugin.labelPrefix} ` : ''}
@@ -152,6 +174,10 @@ function renderPluginNode(
       return (
         <span
           key={key}
+          data-md="plugin"
+          data-template="badge"
+          data-raw={fullMatch}
+          data-prefix-len={String(prefixLen)}
           className={`inline-block font-mono text-[0.82em] font-medium px-1.5 py-0.5 rounded ${styles.surface} ${styles.accentText}`}
         >
           {plugin.labelPrefix ? `${plugin.labelPrefix}: ` : ''}
@@ -165,6 +191,10 @@ function renderPluginNode(
       return (
         <span
           key={key}
+          data-md="plugin"
+          data-template={plugin.templateType}
+          data-raw={fullMatch}
+          data-prefix-len={String(prefixLen)}
           className={`px-1.5 py-0.5 rounded ${styles.surface} ${styles.text}`}
         >
           {plugin.labelPrefix ? `${plugin.labelPrefix}: ` : ''}
@@ -221,7 +251,7 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       });
     }
 
-    const linkMatch = /\[([^\]]+)\]\(([^)\s]+)\)/.exec(remaining);
+    const linkMatch = /\[([^\]]+)\]\(([^)\n]+)\)/.exec(remaining);
     if (linkMatch) {
       consider({
         index: linkMatch.index,
@@ -314,6 +344,9 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       nodes.push(
         <code
           key={key}
+          data-md="code"
+          data-raw={chosen.fullMatch}
+          data-prefix-len="1"
           className="font-mono text-[0.87em] px-1.5 py-0.5 rounded bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#1E2129] text-[#171717] sepia:text-[#2C2218] dark:text-[#E4E4E7]"
         >
           {chosen.groups[0]}
@@ -321,7 +354,9 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       );
     } else if (chosen.kind === 'image') {
       nodes.push(
-        <ResolvedInlineImage key={key} alt={chosen.groups[0]} rawSrc={chosen.groups[1]} />
+        <span key={key} data-md="image" data-raw={chosen.fullMatch} data-prefix-len="0">
+          <ResolvedInlineImage alt={chosen.groups[0]} rawSrc={chosen.groups[1]} />
+        </span>
       );
     } else if (chosen.kind === 'link') {
       const safeUrl = sanitizeHref(chosen.groups[1]);
@@ -329,6 +364,9 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
         nodes.push(
           <a
             key={key}
+            data-md="link"
+            data-raw={chosen.fullMatch}
+            data-prefix-len="1"
             href={safeUrl}
             target="_blank"
             rel="noopener noreferrer"
@@ -339,11 +377,21 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
           </a>
         );
       } else {
-        nodes.push(<span key={key}>{chosen.groups[0]}</span>);
+        nodes.push(
+          <span key={key} data-md="link" data-raw={chosen.fullMatch} data-prefix-len="1">
+            {chosen.groups[0]}
+          </span>
+        );
       }
     } else if (chosen.kind === 'bold') {
       nodes.push(
-        <strong key={key} className="font-semibold text-[#111111] sepia:text-[#1C140C] dark:text-white">
+        <strong
+          key={key}
+          data-md="bold"
+          data-raw={chosen.fullMatch}
+          data-prefix-len="2"
+          className="font-semibold text-[#111111] sepia:text-[#1C140C] dark:text-white"
+        >
           <InlineMarkdownRenderer
             text={chosen.groups[0]}
             inlinePlugins={inlinePlugins}
@@ -354,7 +402,13 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       );
     } else if (chosen.kind === 'italic') {
       nodes.push(
-        <em key={key} className="italic">
+        <em
+          key={key}
+          data-md="italic"
+          data-raw={chosen.fullMatch}
+          data-prefix-len="1"
+          className="italic"
+        >
           <InlineMarkdownRenderer
             text={chosen.groups[0]}
             inlinePlugins={inlinePlugins}
@@ -365,7 +419,13 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       );
     } else if (chosen.kind === 'strike') {
       nodes.push(
-        <del key={key} className="line-through text-[#737373] sepia:text-[#8A7560] dark:text-[#71717A]">
+        <del
+          key={key}
+          data-md="strike"
+          data-raw={chosen.fullMatch}
+          data-prefix-len="2"
+          className="line-through text-[#737373] sepia:text-[#8A7560] dark:text-[#71717A]"
+        >
           {chosen.groups[0]}
         </del>
       );

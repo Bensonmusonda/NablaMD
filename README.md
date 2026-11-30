@@ -4,16 +4,26 @@ Minimalist STEM and technical Markdown notebook with KaTeX math, MathLive equati
 
 ## Environment Variables
 
-Copy `.env.example` and configure secrets in your runtime environment:
+Copy `.env.example` and configure secrets in your runtime environment (never commit real values):
 
 - `GEMINI_API_KEY` (required for AI assistant): Server-side Gemini API key.
 - `GEMINI_MODEL_ID` (optional): Overrides the default Gemini model configured in `server/aiLimits.ts`.
+- `APP_URL` (optional): Public base URL where the app is hosted (for example, your Render service URL).
 - `ALLOWED_ORIGINS` (optional): Comma-separated list of extra origins allowed on `/api/*` (for example, native app WebView origins). Defaults to same-origin only when unset.
-- `S3_*` (optional): Backblaze B2 / S3-compatible media storage credentials for note image uploads.
-- `SHARES_ENABLED` (optional, default **off**): Set to `true` (or `1`) to enable Stage 4 public read-only share links. When unset or false, all share endpoints return `404` and the Share UI is hidden.
+- `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (optional): S3-compatible object storage credentials (Backblaze B2, Cloudflare R2, or AWS S3) for note image uploads. Keep all `S3_*` variables server-side only (never `VITE_` prefixed).
+- `SHARES_ENABLED` (optional, default **off**): Kill switch for public share links. Only `"true"` or `"1"` enables creating and serving share links; when unset or any other value, all share endpoints respond with `404` and the Share UI is hidden.
 - `VITE_SHARE_REPORT_EMAIL` (optional): Abuse-report `mailto:` address shown on `/s/:token` pages (defaults to `report@nablamd.app`).
+- `GOOGLE_APPLICATION_CREDENTIALS` (required on Render): File path pointing to the Firebase Admin service-account JSON mounted as a Render Secret File.
 
 Per-plan quotas and feature flags live in `shared/plans.ts` (shared between client and server). Server-wide operational limits (per-minute rate limits, action credit costs, payload sizes, timeouts, context caps, and IP rate limits) live in `server/aiLimits.ts`.
+
+## Security Notes
+
+- **Shares are static snapshots**: Creating a share link copies the note's current title and Markdown into a snapshot. Later note edits never leak unless the owner explicitly clicks **Update shared copy**.
+- **Tokens are stored hashed**: Share URLs contain a 128-bit random token shown once on creation. Only the SHA-256 hash is stored in server-only `shares/{hash}` (`firestore.rules` denies all client access), so raw tokens cannot be read back from the database.
+- **Images are not included in shares**: Shared notes render an inert `[image not included]` placeholder instead of exposing owner media URLs or generating signed URLs.
+- **Kill switch (`SHARES_ENABLED`)**: Public share links are off by default and can be disabled immediately by unsetting `SHARES_ENABLED` (or setting it to anything other than `"true"` or `"1"`).
+- **Server-side plan enforcement**: Plan limits and quotas (AI credits, image storage, version history caps, and Pro-only share link quotas) are enforced on the server against `entitlements/{uid}` inside Firestore transactions, never trusted from the client.
 
 ## Running Tests
 
@@ -25,31 +35,32 @@ npm run test:versions  # Server-side version cap, pinning, dedupe, concurrency &
 npm run test:photo     # Photo-to-note action whitelist, magic-byte validation, cost, refund & [unclear] tests
 npm run test:headers   # Helmet Referrer-Policy, /s/* no-referrer/no-store/noindex & report-only CSP checks
 npm run test:shares    # Public share link token entropy, Pro gating, concurrency, generic 404, cascade & rate limits
-npm run test:xss       # SharedMarkdownRenderer XSS payload, KaTeX trust:false & non-clickable link checks
+npm run test:xss       # SharedMarkdownRenderer XSS/nested-emphasis & editor URL scheme allowlist checks
 ```
 
 ### Firestore Rules Tests (Requires Firestore Emulator)
 
-Requires Java (JRE 11+) and the Firebase CLI (`firebase`) to launch the local Firestore emulator:
+`firebase-tools` is included in `devDependencies`. Requires Java (JRE 11+) to run the local Firestore emulator:
 
 ```bash
-npm run test:rules
+bun run test:rules     # or: npm run test:rules
 ```
 
 This runs all 12 "Dirty Dozen" adversarial cases from `security_spec.md`, the `aiChats` / `messages` rules suite, server-only `entitlements` / `usage` / `usageGlobal` / `shares` default-deny checks, and `users/{uid}/documents/{docId}/versions/{versionId}` read-only owner / server-only write checks in `firestore.rules.test.ts` against `firestore.rules`.
 
 ## Deployment Notes
 
-### Cloud Run Scaling
+### Hosting on Render
 
-Configure the Cloud Run service scaling settings in the Google Cloud Console:
+The app runs as a **single Node/Express instance** on Render (`npm run build` followed by `npm start`):
 
-- **Minimum instances: `0`** — Keeps idle costs at zero. The server uses lazy pruning for rate-limit state with no background timers so instances scale cleanly to zero.
-- **Maximum instances: `1` or `2`** — Both the per-minute AI rate limiter (`server/aiQuota.ts`) and the IP rate limiters (`express-rate-limit`) are **in-memory per instance**. Keeping max instances low prevents users from multiplying their per-minute burst allowance across many instances.
+- **Single-instance rate limiting**: Both the per-minute AI rate limiter (`server/aiQuota.ts`) and the IP rate limiters (`express-rate-limit`) are **in-memory** with lazy pruning and no background timers. Running as a single instance ensures per-minute burst allowances cannot be multiplied across replicas.
+- **Free tier cold starts**: Render's free tier spins the service down after about 15 minutes of inactivity, causing a cold start on the next request. A lightweight periodic ping to `GET /api/health` keeps the instance warm if needed.
+- **Firebase credentials on Render**: Provide Firebase Admin credentials as a **Render Secret File** (never committed to git) and set the `GOOGLE_APPLICATION_CREDENTIALS` environment variable to that secret file's mounted path (for example, `/etc/secrets/<your-service-account-file>.json`). Grant the service account least-privilege Firestore access (`roles/datastore.user`) so the backend can read `entitlements/{uid}` and manage `usage`, `usageGlobal`, note `versions`, and `shares`.
 
 ### Proxy & Security Headers
 
-- `app.set('trust proxy', 1)` is enabled so client IPs are resolved accurately behind Cloud Run's load balancer.
+- `app.set('trust proxy', 1)` is enabled so client IPs are resolved accurately behind Render's reverse proxy.
 - `helmet` sets `referrerPolicy: { policy: 'strict-origin-when-cross-origin' }` (overriding Helmet's `no-referrer` default) so cross-origin requests from the browser to Google / Firebase APIs still send the page origin—required when the Firebase web API key is HTTP-referrer-restricted (otherwise sign-in fails with `auth/requests-from-referer-...-are-blocked`).
 - `helmet` is active with `Content-Security-Policy-Report-Only` (with `upgradeInsecureRequests: null`, since browsers ignore that directive in report-only mode and log console warnings) so you can audit violation reports before switching `reportOnly: false`.
 - Quick live header check against any local or deployed instance:
@@ -58,17 +69,6 @@ Configure the Cloud Run service scaling settings in the Google Cloud Console:
   curl -sI https://<your-domain>/s/example-token | grep -iE '^(referrer-policy|cache-control|x-robots-tag):'
   ```
   Confirm `/` carries `referrer-policy: strict-origin-when-cross-origin` (with `upgrade-insecure-requests` absent from report-only CSP) and `/s/*` + `/api/public/shares/*` carry `referrer-policy: no-referrer`, `cache-control: no-store`, and `x-robots-tag: noindex, nofollow`.
-
-### Firestore IAM Permissions (Least Privilege)
-
-Server-side entitlement lookups read `entitlements/{uid}`, AI credit accounting writes to `usage/{uid}_{YYYY-MM}` and `usageGlobal/{YYYY-MM-DD}`, version history manages `users/{uid}/documents/{docId}/versions/{versionId}`, and public share links manage server-only `shares/{hash}` in the named Firestore database (`ai-studio-ae5aa94a-0f12-466e-8eea-7d5710205c0f`) using the Firebase Admin SDK, while `firestore.rules` keeps `entitlements`, `usage`, `usageGlobal`, and `shares` denied to clients and restricts `versions` to owner reads only.
-
-Grant **only `roles/datastore.user` (Cloud Datastore User)** — no broader role — on Google Cloud project `gen-lang-client-0962604343` to:
-
-1. **AI Studio preview service account:** `ais-sandbox@ais-europe-west2-b7546ad528ad4.iam.gserviceaccount.com`
-   - Required so the AI Studio preview backend can read `entitlements/{uid}` and run server-side Firestore transactions (`GET /api/me`, `GET /api/ai/usage`, `POST /api/ai/chat`, `POST /api/media/upload`, `/api/notes/:docId/versions`, and `/api/shares`).
-2. **Cloud Run runtime service account** (the service account configured on your deployed Cloud Run revision in `gen-lang-client-0962604343`)
-   - Required so the deployed production service can read `entitlements/{uid}` and update `usage` / `usageGlobal` / note `versions` / `shares` in Firestore via Application Default Credentials.
 
 ## Design Decisions
 

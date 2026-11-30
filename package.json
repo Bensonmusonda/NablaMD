@@ -15,7 +15,7 @@
     "test:photo": "npx tsx --test server/photoToNote.test.ts",
     "test:headers": "npx tsx --test server/securityHeaders.test.ts",
     "test:shares": "npx tsx --test server/shares.test.ts",
-    "test:xss": "npx tsx --test src/components/SharedMarkdownRenderer.test.tsx",
+    "test:xss": "npx tsx --test src/components/SharedMarkdownRenderer.test.tsx src/lib/safeUrl.test.ts",
     "test:rules": "firebase emulators:exec --only firestore \"npx tsx --test firestore.rules.test.ts\""
   },
   "dependencies": {
@@ -42,12 +42,17 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/lora": "^5.3.0",
+    "@fontsource/plus-jakarta-sans": "^5.3.0",
+    "@fontsource/roboto": "^5.3.0",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "firebase-tools": "^15.37.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

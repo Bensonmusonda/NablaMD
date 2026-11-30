@@ -7,11 +7,13 @@ coverage/
 .DS_Store
 *.log
 *.local
-.env*
+.env
+.env.*
 !.env.example
 *.pem
 *.key
 *service-account*.json
 *credentials*.json
+*firebase-adminsdk*.json
 INTERNAL_ROADMAP.md
 public/assets/aistudio/

@@ -116,3 +116,50 @@ test('Shared note policy: images render as [image not included], wiki-links & ht
   );
   assert.ok(html.includes('class="katex"'), 'Valid KaTeX math must render');
 });
+
+test('SharedMarkdownRenderer: nested emphasis renders ***x***, **_x_**, and _**x**_ as bold + italic without breaking snake_case or XSS escaping', () => {
+  const triple = renderShared('***bold italic*** and ***x***');
+  assert.ok(
+    /<strong[^>]*><em[^>]*>bold italic<\/em><\/strong>/.test(triple),
+    `Expected ***bold italic*** to render <strong><em>: ${triple}`
+  );
+  assert.ok(
+    /<strong[^>]*><em[^>]*>x<\/em><\/strong>/.test(triple),
+    `Expected ***x*** to render <strong><em>: ${triple}`
+  );
+  assert.equal(triple.includes('*bold italic*'), false, 'Must not leave literal asterisks');
+
+  const boldThenUnderscoreItalic = renderShared('**_x_**');
+  assert.ok(
+    /<strong[^>]*><em[^>]*>x<\/em><\/strong>/.test(boldThenUnderscoreItalic),
+    `Expected **_x_** to render <strong><em>x</em></strong>: ${boldThenUnderscoreItalic}`
+  );
+
+  const underscoreItalicThenBold = renderShared('_**x**_');
+  assert.ok(
+    /<em[^>]*><strong[^>]*>x<\/strong><\/em>/.test(underscoreItalicThenBold),
+    `Expected _**x**_ to render <em><strong>x</strong></em>: ${underscoreItalicThenBold}`
+  );
+
+  const snakeCase = renderShared('Keep snake_case_identifier untouched.');
+  assert.equal(/<em\b/i.test(snakeCase), false, `Must not italicize snake_case: ${snakeCase}`);
+  assert.ok(snakeCase.includes('snake_case_identifier'));
+
+  const hostileEmphasis = renderShared('***<script>alert(1)</script>***');
+  assert.equal(/<script\b/i.test(hostileEmphasis), false, 'XSS inside *** must stay escaped');
+  assert.ok(
+    hostileEmphasis.includes('&lt;script&gt;alert(1)&lt;/script&gt;'),
+    'Script payload inside *** must be HTML-escaped'
+  );
+});
+
+test('SharedMarkdownRenderer: consecutive blockquote lines render inside a single <blockquote> element', () => {
+  const md = ['> Line one', '> Line two', '>', '> Line four', '', '> Separate quote'].join('\n');
+  const html = renderShared(md);
+  const blockquoteCount = (html.match(/<blockquote\b/g) || []).length;
+  assert.equal(blockquoteCount, 2, `Expected 2 grouped blockquotes, got ${blockquoteCount}: ${html}`);
+  assert.ok(html.includes('Line one') && html.includes('Line two') && html.includes('Line four'));
+  assert.ok(html.includes('Separate quote'));
+});
+
+

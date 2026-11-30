@@ -413,30 +413,109 @@ const renderOrderedBlock: BlockRenderer = (block, idx, ctx) => {
   );
 };
 
-const renderBlockquoteBlock: BlockRenderer = (block, idx, ctx) => {
-  if (ctx.editorMode === 'read') return renderReadModeTextBlock(block, ctx);
+function focusLineFromCardClick(
+  cardEl: HTMLElement,
+  block: MarkdownBlock,
+  rawOffset: number,
+  ctx: BlockRendererContext
+) {
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+
+  ctx.focusBlockAt(block.startLine, rawOffset);
+
+  const lineWrap = cardEl.querySelector<HTMLElement>(
+    `[data-block-start="${block.startLine}"] [role="textbox"]`
+  );
+  if (lineWrap) {
+    lineWrap.contentEditable = 'true';
+    lineWrap.focus({ preventScroll: true });
+  }
+}
+
+function getCalloutHeaderFocusOffset(block: MarkdownBlock): number {
+  const closeBracketIdx = block.raw.indexOf(']');
+  if (closeBracketIdx > 0 && (!block.prefix || closeBracketIdx < block.prefix.length)) {
+    return closeBracketIdx;
+  }
+  return 0;
+}
+
+const renderBlockquoteLine = (
+  block: MarkdownBlock,
+  idx: number,
+  ctx: BlockRendererContext,
+  isCalloutContinuation = false
+): React.ReactNode => {
+  if (ctx.editorMode === 'read') {
+    return (
+      <div
+        key={block.id}
+        data-block-start={block.startLine}
+        data-block-end={block.endLine}
+        className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.7] min-h-[1.4em] ${
+          isCalloutContinuation
+            ? ''
+            : 'italic text-[#404040] sepia:text-[#4A3B2C] dark:text-[#D4D4D8]'
+        }`}
+      >
+        {block.content ? (
+          <InlineMarkdownRenderer
+            text={block.content}
+            inlinePlugins={ctx.inlinePlugins}
+            onWikiLinkClick={ctx.onWikiLinkClick}
+          />
+        ) : (
+          '\u00a0'
+        )}
+      </div>
+    );
+  }
+
   const commonProps = getInlineLineProps(block, idx, ctx);
   return wrapBlockWithContextMenu(
     block,
     ctx,
-    <blockquote
-      data-block-start={block.startLine}
-      data-block-end={block.endLine}
-      className="my-2 rounded-xl bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#16181D] px-4 py-3"
-    >
+    <div data-block-start={block.startLine} data-block-end={block.endLine}>
       <RichInlineLine
         {...commonProps}
-        placeholder="Quote"
-        className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.7] italic text-[#404040] sepia:text-[#4A3B2C] dark:text-[#D4D4D8]`}
+        placeholder={isCalloutContinuation ? 'Callout text' : 'Quote'}
+        className={
+          isCalloutContinuation
+            ? `${ctx.fontBodyClass} text-[15.5px] leading-[1.65]`
+            : `${ctx.fontBodyClass} text-[15.5px] leading-[1.7] italic text-[#404040] sepia:text-[#4A3B2C] dark:text-[#D4D4D8]`
+        }
       />
+    </div>
+  );
+};
+
+const renderBlockquoteBlock: BlockRenderer = (block, idx, ctx) => {
+  const isLive = ctx.editorMode === 'live';
+  return (
+    <blockquote
+      key={`bq_${block.id}`}
+      onClick={
+        isLive
+          ? (e) => {
+              const target = e.target as HTMLElement | null;
+              if (target?.closest('[role="textbox"]')) return;
+              focusLineFromCardClick(e.currentTarget, block, block.raw.length, ctx);
+            }
+          : undefined
+      }
+      className={`my-2 rounded-xl bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#16181D] px-4 py-3 space-y-1 ${
+        isLive ? 'cursor-text' : ''
+      }`}
+    >
+      {renderBlockquoteLine(block, idx, ctx)}
     </blockquote>
   );
 };
 
 const renderPluginBlock: BlockRenderer = (block, idx, ctx) => {
-  if (ctx.editorMode === 'read') return renderReadModeTextBlock(block, ctx);
   if (!block.pluginMatch) return renderParagraphBlock(block, idx, ctx);
-  const commonProps = getInlineLineProps(block, idx, ctx);
+  const isLive = ctx.editorMode === 'live';
   const match = block.pluginMatch;
   const styles = PLUGIN_ACCENT_STYLES[match.plugin.accentColor] || PLUGIN_ACCENT_STYLES.blue;
   const headingGroup =
@@ -444,24 +523,69 @@ const renderPluginBlock: BlockRenderer = (block, idx, ctx) => {
       ? match.groups[0]
       : match.plugin.labelPrefix || match.plugin.name;
 
-  return wrapBlockWithContextMenu(
-    block,
-    ctx,
+  if (!isLive) {
+    return (
+      <div
+        key={block.id}
+        className={`my-2 rounded-xl px-4 py-3 space-y-1 ${styles.surface} ${styles.text}`}
+      >
+        <div className={`text-xs font-semibold tracking-tight select-none ${styles.accentText}`}>
+          <span>{headingGroup}</span>
+        </div>
+        <div
+          data-block-start={block.startLine}
+          data-block-end={block.endLine}
+          className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.65]`}
+        >
+          <InlineMarkdownRenderer
+            text={block.content}
+            inlinePlugins={ctx.inlinePlugins}
+            onWikiLinkClick={ctx.onWikiLinkClick}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const commonProps = getInlineLineProps(block, idx, ctx);
+
+  return (
     <div
-      data-block-start={block.startLine}
-      data-block-end={block.endLine}
-      className={`my-2 rounded-xl px-4 py-3 ${styles.surface} ${styles.text}`}
+      key={`pb_${block.id}`}
+      onClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[role="textbox"]')) return;
+        const offset = target?.closest('[data-callout-header]')
+          ? getCalloutHeaderFocusOffset(block)
+          : block.prefix?.length || 0;
+        focusLineFromCardClick(e.currentTarget, block, offset, ctx);
+      }}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[data-block-start]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        ctx.openBlockContextMenu(target, block, { x: e.clientX, y: e.clientY });
+      }}
+      className={`my-2 rounded-xl px-4 py-3 space-y-1 cursor-text ${styles.surface} ${styles.text}`}
     >
       <div
-        className={`text-xs font-semibold tracking-tight mb-1 select-none ${styles.accentText}`}
+        data-callout-header="true"
+        className={`text-xs font-semibold tracking-tight select-none cursor-text ${styles.accentText}`}
       >
         <span>{headingGroup}</span>
       </div>
-      <RichInlineLine
-        {...commonProps}
-        placeholder="Callout text"
-        className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.65]`}
-      />
+      {wrapBlockWithContextMenu(
+        block,
+        ctx,
+        <div data-block-start={block.startLine} data-block-end={block.endLine}>
+          <RichInlineLine
+            {...commonProps}
+            placeholder="Callout text"
+            className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.65]`}
+          />
+        </div>
+      )}
     </div>
   );
 };
@@ -512,3 +636,222 @@ export function renderEditorBlock(
   const renderer = BLOCK_RENDERERS[block.type] || renderParagraphBlock;
   return renderer(block, idx, ctx);
 }
+
+export interface IndexedMarkdownBlock {
+  block: MarkdownBlock;
+  idx: number;
+}
+
+export type RenderableBlockGroup =
+  | { kind: 'single'; key: string; block: MarkdownBlock; idx: number }
+  | { kind: 'blockquote-group'; key: string; items: IndexedMarkdownBlock[] }
+  | {
+      kind: 'callout-group';
+      key: string;
+      lead: IndexedMarkdownBlock;
+      continuations: IndexedMarkdownBlock[];
+    };
+
+/**
+ * Groups consecutive blockquote lines into a single visual blockquote card, and attaches
+ * consecutive `> ` continuation lines immediately following a callout into the same callout card,
+ * while preserving per-line Live Inline editing blocks inside.
+ */
+export function groupRenderableBlocks(blocks: MarkdownBlock[]): RenderableBlockGroup[] {
+  const groups: RenderableBlockGroup[] = [];
+  let i = 0;
+
+  while (i < blocks.length) {
+    const block = blocks[i];
+
+    if (block.type === 'plugin-block' && block.pluginMatch?.plugin.templateType === 'callout') {
+      const lead: IndexedMarkdownBlock = { block, idx: i };
+      const continuations: IndexedMarkdownBlock[] = [];
+      let j = i + 1;
+      while (j < blocks.length && blocks[j].type === 'blockquote') {
+        continuations.push({ block: blocks[j], idx: j });
+        j += 1;
+      }
+      groups.push({
+        kind: 'callout-group',
+        key: `callout_group_${block.id}`,
+        lead,
+        continuations,
+      });
+      i = j;
+      continue;
+    }
+
+    if (block.type === 'blockquote') {
+      const items: IndexedMarkdownBlock[] = [{ block, idx: i }];
+      let j = i + 1;
+      while (j < blocks.length && blocks[j].type === 'blockquote') {
+        items.push({ block: blocks[j], idx: j });
+        j += 1;
+      }
+      groups.push({
+        kind: 'blockquote-group',
+        key: `bq_group_${block.id}`,
+        items,
+      });
+      i = j;
+      continue;
+    }
+
+    groups.push({
+      kind: 'single',
+      key: block.id,
+      block,
+      idx: i,
+    });
+    i += 1;
+  }
+
+  return groups;
+}
+
+export function renderEditorBlockGroup(
+  group: RenderableBlockGroup,
+  ctx: BlockRendererContext
+): React.ReactNode {
+  if (group.kind === 'single') {
+    return renderEditorBlock(group.block, group.idx, ctx);
+  }
+
+  if (group.kind === 'blockquote-group') {
+    const isLive = ctx.editorMode === 'live';
+    const firstBlock = group.items[0].block;
+    const lastBlock = group.items[group.items.length - 1].block;
+
+    return (
+      <blockquote
+        key={group.key}
+        onClick={
+          isLive
+            ? (e) => {
+                const target = e.target as HTMLElement | null;
+                if (target?.closest('[role="textbox"]')) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const nearTop = e.clientY - rect.top < rect.height / 2;
+                const targetBlock = nearTop ? firstBlock : lastBlock;
+                focusLineFromCardClick(
+                  e.currentTarget,
+                  targetBlock,
+                  nearTop ? targetBlock.prefix?.length || 0 : targetBlock.raw.length,
+                  ctx
+                );
+              }
+            : undefined
+        }
+        onContextMenu={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('[data-block-start]')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          ctx.openBlockContextMenu(target, firstBlock, { x: e.clientX, y: e.clientY });
+        }}
+        className={`my-2 rounded-xl bg-[#F2F2F0] sepia:bg-[#ECE4D3] dark:bg-[#16181D] px-4 py-3 space-y-1 ${
+          isLive ? 'cursor-text' : ''
+        }`}
+      >
+        {group.items.map(({ block, idx }) => renderBlockquoteLine(block, idx, ctx, false))}
+      </blockquote>
+    );
+  }
+
+  // Callout group: lead callout line + optional consecutive `> ` continuation lines
+  const { lead, continuations } = group;
+  const block = lead.block;
+  if (!block.pluginMatch) {
+    return renderParagraphBlock(block, lead.idx, ctx);
+  }
+
+  const isLive = ctx.editorMode === 'live';
+  const match = block.pluginMatch;
+  const styles = PLUGIN_ACCENT_STYLES[match.plugin.accentColor] || PLUGIN_ACCENT_STYLES.blue;
+  const headingGroup =
+    match.groups.length > 1
+      ? match.groups[0]
+      : match.plugin.labelPrefix || match.plugin.name;
+
+  if (!isLive) {
+    return (
+      <div
+        key={group.key}
+        className={`my-2 rounded-xl px-4 py-3 space-y-1 ${styles.surface} ${styles.text}`}
+      >
+        <div className={`text-xs font-semibold tracking-tight select-none ${styles.accentText}`}>
+          <span>{headingGroup}</span>
+        </div>
+        <div
+          data-block-start={block.startLine}
+          data-block-end={block.endLine}
+          className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.65]`}
+        >
+          <InlineMarkdownRenderer
+            text={block.content}
+            inlinePlugins={ctx.inlinePlugins}
+            onWikiLinkClick={ctx.onWikiLinkClick}
+          />
+        </div>
+        {continuations.map(({ block: contBlock, idx: contIdx }) =>
+          renderBlockquoteLine(contBlock, contIdx, ctx, true)
+        )}
+      </div>
+    );
+  }
+
+  const leadProps = getInlineLineProps(block, lead.idx, ctx);
+  const lastBlock =
+    continuations.length > 0 ? continuations[continuations.length - 1].block : block;
+
+  return (
+    <div
+      key={group.key}
+      onClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[role="textbox"]')) return;
+        if (target?.closest('[data-callout-header]')) {
+          focusLineFromCardClick(e.currentTarget, block, getCalloutHeaderFocusOffset(block), ctx);
+          return;
+        }
+        const rect = e.currentTarget.getBoundingClientRect();
+        const nearBottom =
+          continuations.length > 0 && e.clientY - rect.top > rect.height * 0.7;
+        const targetBlock = nearBottom ? lastBlock : block;
+        const offset = nearBottom ? targetBlock.raw.length : getCalloutHeaderFocusOffset(block);
+        focusLineFromCardClick(e.currentTarget, targetBlock, offset, ctx);
+      }}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[data-block-start]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        ctx.openBlockContextMenu(target, block, { x: e.clientX, y: e.clientY });
+      }}
+      className={`my-2 rounded-xl px-4 py-3 space-y-1 cursor-text ${styles.surface} ${styles.text}`}
+    >
+      <div
+        data-callout-header="true"
+        className={`text-xs font-semibold tracking-tight select-none cursor-text ${styles.accentText}`}
+      >
+        <span>{headingGroup}</span>
+      </div>
+      {wrapBlockWithContextMenu(
+        block,
+        ctx,
+        <div data-block-start={block.startLine} data-block-end={block.endLine}>
+          <RichInlineLine
+            {...leadProps}
+            placeholder="Callout text"
+            className={`${ctx.fontBodyClass} text-[15.5px] leading-[1.65]`}
+          />
+        </div>
+      )}
+      {continuations.map(({ block: contBlock, idx: contIdx }) =>
+        renderBlockquoteLine(contBlock, contIdx, ctx, true)
+      )}
+    </div>
+  );
+}
+

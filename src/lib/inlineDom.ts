@@ -57,7 +57,7 @@ function findNextInlineMatch(
     });
   }
 
-  const linkMatch = /\[([^\]]+)\]\(([^)\s]+)\)/.exec(text);
+  const linkMatch = /\[([^\]]+)\]\(([^)\n]+)\)/.exec(text);
   if (linkMatch) {
     consider({
       index: linkMatch.index,
@@ -266,21 +266,28 @@ function createCollapsedTokenElement(
 
   if (token.kind === 'link') {
     const safeUrl = sanitizeHref(token.url || '');
-    const el = doc.createElement('a');
-    el.setAttribute('data-token-idx', String(tokenIdx));
-    el.setAttribute('data-md', 'link');
-    el.setAttribute('data-raw', token.raw);
-    el.setAttribute('data-prefix-len', String(token.prefix.length));
     if (safeUrl) {
+      const el = doc.createElement('a');
+      el.setAttribute('data-token-idx', String(tokenIdx));
+      el.setAttribute('data-md', 'link');
+      el.setAttribute('data-raw', token.raw);
+      el.setAttribute('data-prefix-len', String(token.prefix.length));
       el.setAttribute('data-href', safeUrl);
       el.href = safeUrl;
       el.target = '_blank';
       el.rel = 'noopener noreferrer';
       el.title = `Click to edit · Cmd/Ctrl+Click to open ${safeUrl}`;
+      el.className = cls;
+      el.textContent = token.inner;
+      return el;
     }
-    el.className = cls;
-    el.textContent = token.inner;
-    return el;
+    const plainEl = doc.createElement('span');
+    plainEl.setAttribute('data-token-idx', String(tokenIdx));
+    plainEl.setAttribute('data-md', 'link');
+    plainEl.setAttribute('data-raw', token.raw);
+    plainEl.setAttribute('data-prefix-len', String(token.prefix.length));
+    plainEl.textContent = token.inner;
+    return plainEl;
   }
 
   const tagMap: Record<string, string> = {
@@ -452,7 +459,12 @@ export function serializeInlineDomToMarkdown(root: HTMLElement): string {
     }
     if (mdType === 'link') {
       const inner = Array.from(el.childNodes).map(walk).join('');
-      const href = el.getAttribute('data-href') || el.getAttribute('href') || '';
+      let href = el.getAttribute('data-href') || el.getAttribute('href') || '';
+      if (!href) {
+        const raw = el.getAttribute('data-raw') || '';
+        const rawMatch = /^\[[^\]]*\]\(([^)\n]*)\)$/.exec(raw);
+        if (rawMatch) href = rawMatch[1];
+      }
       return `[${inner}](${href})`;
     }
     if (el.tagName.toLowerCase() === 'br') {
@@ -758,3 +770,88 @@ export function setCaretAtMarkdownOffset(root: HTMLElement, targetMdOffset: numb
   sel.removeAllRanges();
   sel.addRange(fallback);
 }
+
+/**
+ * Read-only lookup mapping a canonical markdown offset inside `root` to a DOM
+ * `(node, offset)` pair without mutating the DOM (used for programmatic selections
+ * like Shift+Arrow crossing block boundaries).
+ */
+export function getDomPointAtMarkdownOffset(
+  root: HTMLElement,
+  targetMdOffset: number
+): { node: Node; offset: number } {
+  let remaining = Math.max(0, targetMdOffset);
+
+  function findInside(node: Node): { node: Node; offset: number } | null {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const rawText = node.textContent || '';
+      const len = rawText.replace(/\u200B/g, '').length;
+      if (remaining <= len) {
+        let seen = 0;
+        let idx = 0;
+        while (idx < rawText.length && seen < remaining) {
+          if (rawText[idx] !== '\u200B') seen += 1;
+          idx += 1;
+        }
+        return { node, offset: idx };
+      }
+      remaining = Math.max(0, remaining - len);
+      return null;
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return null;
+    const el = node as HTMLElement;
+    if (
+      el.getAttribute('data-wikilink-open') !== null ||
+      el.getAttribute('data-link-open') !== null
+    ) {
+      return null;
+    }
+
+    const mdType = el.getAttribute('data-md');
+    const rawAttr = el.getAttribute('data-raw');
+
+    if (mdType && rawAttr && el.getAttribute('data-md-active') !== 'true') {
+      if (remaining < rawAttr.length) {
+        if (el.getAttribute('data-template') === 'math') {
+          const parent = el.parentNode || root;
+          const idx = Array.from(parent.childNodes).indexOf(el);
+          return { node: parent, offset: remaining > 0 ? idx + 1 : Math.max(0, idx) };
+        }
+        const prefixLen = Number(el.getAttribute('data-prefix-len') || '0') || 0;
+        const textNode = el.firstChild;
+        if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+          const innerPos = Math.max(
+            0,
+            Math.min(remaining - prefixLen, (textNode.textContent || '').length)
+          );
+          return { node: textNode, offset: innerPos };
+        }
+        const parent = el.parentNode || root;
+        const idx = Array.from(parent.childNodes).indexOf(el);
+        return { node: parent, offset: remaining > prefixLen ? idx + 1 : Math.max(0, idx) };
+      }
+      if (remaining === rawAttr.length) {
+        const parent = el.parentNode || root;
+        const idx = Array.from(parent.childNodes).indexOf(el);
+        return { node: parent, offset: idx + 1 };
+      }
+      remaining = Math.max(0, remaining - rawAttr.length);
+      return null;
+    }
+
+    for (const child of Array.from(el.childNodes)) {
+      const hit = findInside(child);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  for (const child of Array.from(root.childNodes)) {
+    const hit = findInside(child);
+    if (hit) return hit;
+  }
+
+  return { node: root, offset: root.childNodes.length };
+}
+

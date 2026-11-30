@@ -2,32 +2,97 @@ import React from 'react';
 import { CODE_TOKEN_CLASSES, tokenizeCodeLines } from '../lib/codeHighlight';
 import { MarkdownBlock, parseMarkdownBlocks } from '../lib/markdownEngine';
 import { renderMathHtml } from '../lib/mathRender';
+import { sanitizeLinkHref } from '../lib/safeUrl';
 
 export const SHARED_IMAGE_PLACEHOLDER = '[image not included]';
 
 const DANGEROUS_KATEX_HTML_RE =
   /<(?:script|iframe|object|embed|img|a|form|input|meta|link|base)\b|on[a-z]+\s*=|javascript:|data:text\/html|vbscript:/i;
 
-const SAFE_DISPLAY_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
-
 /**
  * Validates whether a Markdown link URL uses an explicit safe scheme (http, https, or mailto)
  * solely for displaying it as inert plain text. Never emits javascript:, data:, file:, or vbscript:.
  */
 export function extractSafeDisplayUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  // Strip ASCII control chars / whitespace that browsers might ignore in scheme parsing
-  const compact = trimmed.replace(/[\u0000-\u001f\u007f\s]+/g, '');
-  try {
-    const parsed = new URL(compact);
-    if (!SAFE_DISPLAY_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
-      return null;
+  return sanitizeLinkHref(rawUrl, { allowRelative: false });
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return !!ch && /[A-Za-z0-9]/.test(ch);
+}
+
+function findClosingEmphasis(
+  text: string,
+  from: number,
+  markerChar: '*' | '_',
+  count: 1 | 2 | 3
+): number {
+  let j = from;
+  while (j < text.length) {
+    const c = text[j];
+    if (c === '\\') {
+      j += 2;
+      continue;
     }
-    return parsed.href;
-  } catch {
-    return null;
+    if (c === '`') {
+      const codeEnd = text.indexOf('`', j + 1);
+      if (codeEnd !== -1) {
+        j = codeEnd + 1;
+        continue;
+      }
+    }
+    if (c === '$' && text[j + 1] !== '$') {
+      let mathEnd = -1;
+      for (let k = j + 1; k < text.length; k += 1) {
+        if (text[k] === '\\') {
+          k += 1;
+          continue;
+        }
+        if (text[k] === '$') {
+          mathEnd = k;
+          break;
+        }
+      }
+      if (mathEnd > j + 1) {
+        j = mathEnd + 1;
+        continue;
+      }
+    }
+    if (c === markerChar) {
+      let runEnd = j;
+      while (runEnd < text.length && text[runEnd] === markerChar) {
+        runEnd += 1;
+      }
+      const runLen = runEnd - j;
+      const canCloseAt = (closeIdx: number) =>
+        closeIdx > from &&
+        text[closeIdx - 1] !== ' ' &&
+        (markerChar !== '_' || !isWordChar(text[closeIdx + count]));
+
+      if (count === 3) {
+        if (runLen >= 3) {
+          const closeIdx = runEnd - 3;
+          if (canCloseAt(closeIdx)) return closeIdx;
+        }
+      } else if (count === 2) {
+        if (runLen >= 2) {
+          const closeIdx = runLen === 3 ? j + 1 : j;
+          if (canCloseAt(closeIdx)) return closeIdx;
+        }
+      } else {
+        if (runLen === 1 && canCloseAt(j)) {
+          return j;
+        }
+        if (runLen === 3 && canCloseAt(runEnd - 1)) {
+          return runEnd - 1;
+        }
+      }
+      j = runEnd;
+      continue;
+    }
+    j += 1;
   }
+  return -1;
 }
 
 function SafeMath({ latex, displayMode }: { latex: string; displayMode: boolean }) {
@@ -203,7 +268,7 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
         const closeParen = text.indexOf(')', closeBracket + 2);
         if (closeParen > closeBracket + 1) {
           const label = text.slice(i + 1, closeBracket);
-          const rawHref = text.slice(closeBracket + 2, closeParen).trim().split(/\s+/)[0] || '';
+          const rawHref = text.slice(closeBracket + 2, closeParen);
           const safeDisplayUrl = extractSafeDisplayUrl(rawHref);
           flushPlain();
           nodes.push(
@@ -222,18 +287,45 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
       }
     }
 
-    // Bold **...**
-    if (ch === '*' && text[i + 1] === '*') {
-      const end = text.indexOf('**', i + 2);
-      if (end > i + 2) {
-        flushPlain();
-        nodes.push(
-          <strong key={nextKey()} className="font-semibold">
-            {renderSafeInline(text.slice(i + 2, end), depth + 1)}
-          </strong>
-        );
-        i = end + 2;
-        continue;
+    // Bold + italic ***...*** or ___...___
+    if (
+      (ch === '*' && text[i + 1] === '*' && text[i + 2] === '*') ||
+      (ch === '_' && text[i + 1] === '_' && text[i + 2] === '_' && !isWordChar(text[i - 1]))
+    ) {
+      const markerChar = ch as '*' | '_';
+      if (text[i + 3] && text[i + 3] !== ' ' && text[i + 3] !== markerChar) {
+        const end = findClosingEmphasis(text, i + 3, markerChar, 3);
+        if (end > i + 3) {
+          flushPlain();
+          nodes.push(
+            <strong key={nextKey()} className="font-semibold">
+              <em className="italic">{renderSafeInline(text.slice(i + 3, end), depth + 1)}</em>
+            </strong>
+          );
+          i = end + 3;
+          continue;
+        }
+      }
+    }
+
+    // Bold **...** or __...__
+    if (
+      (ch === '*' && text[i + 1] === '*' && text[i + 2] !== '*') ||
+      (ch === '_' && text[i + 1] === '_' && text[i + 2] !== '_' && !isWordChar(text[i - 1]))
+    ) {
+      const markerChar = ch as '*' | '_';
+      if (text[i + 2] && text[i + 2] !== ' ') {
+        const end = findClosingEmphasis(text, i + 2, markerChar, 2);
+        if (end > i + 2) {
+          flushPlain();
+          nodes.push(
+            <strong key={nextKey()} className="font-semibold">
+              {renderSafeInline(text.slice(i + 2, end), depth + 1)}
+            </strong>
+          );
+          i = end + 2;
+          continue;
+        }
       }
     }
 
@@ -270,10 +362,14 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
       }
     }
 
-    // Italic *...*
-    if (ch === '*' && text[i + 1] !== '*' && text[i + 1] !== ' ') {
-      const end = text.indexOf('*', i + 1);
-      if (end > i + 1 && text[end - 1] !== ' ') {
+    // Italic *...* or _..._
+    if (
+      (ch === '*' && text[i + 1] !== '*' && text[i + 1] !== ' ') ||
+      (ch === '_' && text[i + 1] !== '_' && text[i + 1] !== ' ' && !isWordChar(text[i - 1]))
+    ) {
+      const markerChar = ch as '*' | '_';
+      const end = findClosingEmphasis(text, i + 1, markerChar, 1);
+      if (end > i + 1) {
         flushPlain();
         nodes.push(
           <em key={nextKey()} className="italic">
@@ -508,6 +604,39 @@ function renderBlock(block: MarkdownBlock): React.ReactNode {
   }
 }
 
+function renderGroupedBlocks(blocks: MarkdownBlock[]): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < blocks.length) {
+    if (blocks[i].type === 'blockquote') {
+      const group: MarkdownBlock[] = [];
+      while (i < blocks.length && blocks[i].type === 'blockquote') {
+        group.push(blocks[i]);
+        i += 1;
+      }
+      nodes.push(
+        <blockquote
+          key={`bq_group_${group[0].id}`}
+          className="my-3 pl-4 border-l-2 border-[var(--folio-accent)] text-[#404040] sepia:text-[#574736] dark:text-[#D4D4D8] italic leading-[1.75] space-y-1"
+        >
+          {group.map((b) => (
+            <div key={b.id} className="min-h-[1.2em] break-words">
+              {b.content ? renderSafeInline(b.content) : '\u00a0'}
+            </div>
+          ))}
+        </blockquote>
+      );
+      continue;
+    }
+
+    nodes.push(renderBlock(blocks[i]));
+    i += 1;
+  }
+
+  return nodes;
+}
+
 export interface SharedMarkdownRendererProps {
   content: string;
 }
@@ -525,7 +654,7 @@ export const SharedMarkdownRenderer: React.FC<SharedMarkdownRendererProps> = ({ 
 
   return (
     <div className="prose-serif text-[16px] sm:text-[17px] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC]">
-      {blocks.map((block) => renderBlock(block))}
+      {renderGroupedBlocks(blocks)}
     </div>
   );
 };

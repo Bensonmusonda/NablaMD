@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,12 +13,19 @@ import { getMarkdownOffsetAtPoint, serializeInlineDomToMarkdown } from '../lib/i
 import { countWords, MarkdownBlock, parseMarkdownBlocks } from '../lib/markdownEngine';
 import { saveNoteImage } from '../lib/mediaStorage';
 import { compileActivePlugins } from '../lib/pluginEngine';
+import {
+  applyTextReplacementToDocument,
+  isInlineEditableBlockType,
+  resolveEditorSelection,
+  startsWithMarkdownBlockSyntax,
+} from '../lib/selectionMarkdown';
 import { computeSmartAutoClose } from '../lib/smartAutoClose';
 import { ContextMenu } from './ContextMenu';
-import { renderEditorBlock } from './editor/blockRegistry';
+import { groupRenderableBlocks, renderEditorBlockGroup } from './editor/blockRegistry';
 import { DocumentHeader } from './editor/DocumentHeader';
 import {
   buildBlockContextMenuState,
+  buildCanvasContextMenuState,
   captureSelectionSnapshot,
   getFontBodyClass,
   getSyncLabel,
@@ -29,8 +37,10 @@ import {
   BlockRendererContext,
   EditorContextMenuState,
   EditorSelectionSnapshot,
+  LiveCutRange,
   LiveMarkdownEditorHandle,
   LiveMarkdownEditorProps,
+  LivePasteTarget,
 } from './editor/types';
 import { useEditorCommands } from './editor/useEditorCommands';
 import { useEditorContextMenu } from './editor/useEditorContextMenu';
@@ -96,19 +106,47 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       if (!ta || editorMode !== 'raw') return;
       const scroller = ta.closest('main');
       const prevScrollTop = scroller ? scroller.scrollTop : 0;
-      ta.style.height = 'auto';
-      ta.style.height = `${ta.scrollHeight}px`;
+      const prevFlexGrow = ta.style.flexGrow;
+      ta.style.flexGrow = '0';
+      ta.style.height = '0px';
+      const nextHeight = Math.max(240, ta.scrollHeight);
+      ta.style.height = `${nextHeight}px`;
+      ta.style.flexGrow = prevFlexGrow;
       if (scroller) {
         scroller.scrollTop = prevScrollTop;
       }
     }, [editorMode]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (editorMode !== 'raw') return;
       syncRawTextareaHeight();
+      const rafId = window.requestAnimationFrame(syncRawTextareaHeight);
+      return () => window.cancelAnimationFrame(rafId);
+    }, [activeDoc.content, activeDoc.id, editorMode, proseFont, syncRawTextareaHeight]);
+
+    useEffect(() => {
+      if (editorMode !== 'raw') return;
+      const ta = rawTextareaRef.current;
       window.addEventListener('resize', syncRawTextareaHeight);
-      return () => window.removeEventListener('resize', syncRawTextareaHeight);
-    }, [activeDoc.content, activeDoc.id, editorMode, syncRawTextareaHeight]);
+
+      let observer: ResizeObserver | null = null;
+      if (ta && typeof ResizeObserver !== 'undefined') {
+        let lastWidth = ta.getBoundingClientRect().width;
+        observer = new ResizeObserver((entries) => {
+          const nextWidth = entries[0]?.contentRect.width ?? lastWidth;
+          if (Math.abs(nextWidth - lastWidth) > 0.5) {
+            lastWidth = nextWidth;
+            syncRawTextareaHeight();
+          }
+        });
+        observer.observe(ta);
+      }
+
+      return () => {
+        window.removeEventListener('resize', syncRawTextareaHeight);
+        observer?.disconnect();
+      };
+    }, [editorMode, syncRawTextareaHeight]);
 
     const { inlinePlugins, blockPlugins } = useMemo(
       () => compileActivePlugins(plugins),
@@ -119,6 +157,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       () => parseMarkdownBlocks(activeDoc.content, blockPlugins),
       [activeDoc.content, blockPlugins]
     );
+
+    const renderableGroups = useMemo(() => groupRenderableBlocks(blocks), [blocks]);
 
     const wordCount = useMemo(() => countWords(activeDoc.content), [activeDoc.content]);
     const readMinutes = Math.max(1, Math.ceil(wordCount / 220));
@@ -271,11 +311,12 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         captureSelectionSnapshot(
           activeDoc.id,
           editorMode,
+          blocks,
           blocksContainerRef.current,
           lineElementsRef.current,
           rawTextareaRef.current
         ),
-      [activeDoc.id, editorMode]
+      [activeDoc.id, blocks, editorMode]
     );
 
     const inlineMath = useInlineMathAssistant({
@@ -343,8 +384,115 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       [commands, onShowToast]
     );
 
+    const focusAfterLiveEdit = useCallback(
+      (nextDocContent: string, targetLine: number, targetRawOffset: number) => {
+        const nextBlocks = parseMarkdownBlocks(nextDocContent, blockPlugins);
+        const targetBlock = nextBlocks.find(
+          (b) => targetLine >= b.startLine && targetLine <= b.endLine
+        );
+        const isInlineTarget =
+          Boolean(targetBlock) &&
+          targetBlock!.startLine === targetLine &&
+          isInlineEditableBlockType(targetBlock);
+
+        if (isInlineTarget) {
+          focusBlockAt(targetLine, targetRawOffset);
+        } else {
+          setFocusedLine(null);
+          setFocusedRawOffset(null);
+          setPendingCaret(null);
+        }
+      },
+      [blockPlugins, focusBlockAt]
+    );
+
+    const applyLiveTextPaste = useCallback(
+      (
+        startLine: number,
+        endLine: number,
+        beforeRaw: string,
+        pastedText: string,
+        afterRaw: string
+      ) => {
+        const { nextContent, targetLine, targetRawOffset } = applyTextReplacementToDocument(
+          activeDoc.content,
+          startLine,
+          endLine,
+          beforeRaw,
+          pastedText,
+          afterRaw
+        );
+        onChangeContent(activeDoc.id, nextContent);
+        focusAfterLiveEdit(nextContent, targetLine, targetRawOffset);
+      },
+      [activeDoc.content, activeDoc.id, focusAfterLiveEdit, onChangeContent]
+    );
+
+    const applyLivePasteToTarget = useCallback(
+      (target: LivePasteTarget, pastedText: string) => {
+        const normalized = pastedText.replace(/\r\n?/g, '\n');
+        window.getSelection()?.removeAllRanges();
+
+        if (target.kind === 'range') {
+          const dropPrefix =
+            target.canDropEmptyPrefix && startsWithMarkdownBlockSyntax(normalized);
+          const effectiveBefore = dropPrefix ? '' : target.beforeRaw;
+          applyLiveTextPaste(
+            target.startLine,
+            target.endLine,
+            effectiveBefore,
+            normalized,
+            target.afterRaw
+          );
+          return;
+        }
+
+        if (target.kind === 'after-block') {
+          const lines = activeDoc.content.split('\n');
+          const insertIdx = Math.max(0, Math.min(target.line + 1, lines.length));
+          const pastedLines = normalized.split('\n');
+          lines.splice(insertIdx, 0, ...pastedLines);
+          const nextContent = lines.join('\n');
+          onChangeContent(activeDoc.id, nextContent);
+          const targetLine = insertIdx + pastedLines.length - 1;
+          const targetRawOffset = pastedLines[pastedLines.length - 1].length;
+          focusAfterLiveEdit(nextContent, targetLine, targetRawOffset);
+          return;
+        }
+
+        // target.kind === 'canvas-end'
+        const lastBlock = blocks[blocks.length - 1];
+        if (
+          lastBlock &&
+          (lastBlock.type === 'empty' ||
+            (lastBlock.type === 'paragraph' && lastBlock.content === ''))
+        ) {
+          applyLiveTextPaste(lastBlock.startLine, lastBlock.endLine, '', normalized, '');
+          return;
+        }
+
+        const lines = activeDoc.content.length === 0 ? [] : activeDoc.content.split('\n');
+        const insertIdx = lines.length;
+        const pastedLines = normalized.split('\n');
+        lines.push(...pastedLines);
+        const nextContent = lines.join('\n');
+        onChangeContent(activeDoc.id, nextContent);
+        const targetLine = insertIdx + pastedLines.length - 1;
+        const targetRawOffset = pastedLines[pastedLines.length - 1].length;
+        focusAfterLiveEdit(nextContent, targetLine, targetRawOffset);
+      },
+      [
+        activeDoc.content,
+        activeDoc.id,
+        applyLiveTextPaste,
+        blocks,
+        focusAfterLiveEdit,
+        onChangeContent,
+      ]
+    );
+
     const handleImageFiles = useCallback(
-      async (files: File[]) => {
+      async (files: File[], pasteTarget?: LivePasteTarget) => {
         if (editorMode === 'read' || files.length === 0) return;
         const batch = files.slice(0, 5);
         const insertedLines: string[] = [];
@@ -364,7 +512,12 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         }
 
         if (insertedLines.length > 0) {
-          commands.insertMarkdown(insertedLines.join('\n\n'));
+          const md = insertedLines.join('\n\n');
+          if (pasteTarget && editorMode === 'live') {
+            applyLivePasteToTarget(pasteTarget, md);
+          } else {
+            commands.insertMarkdown(md);
+          }
           if (syncedCount === insertedLines.length) {
             onShowToast?.(
               insertedLines.length === 1
@@ -382,56 +535,201 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
           onShowToast?.(firstError);
         }
       },
-      [commands, editorMode, onShowToast]
+      [applyLivePasteToTarget, commands, editorMode, onShowToast]
     );
 
-    const applyLiveTextPaste = useCallback(
-      (
-        startLine: number,
-        endLine: number,
-        beforeRaw: string,
-        pastedText: string,
-        afterRaw: string
-      ) => {
-        const combined = `${beforeRaw}${pastedText}${afterRaw}`;
-        const lines = activeDoc.content.split('\n');
-        const replacementLines = combined.split('\n');
-        lines.splice(startLine, endLine - startLine + 1, ...replacementLines);
-        const nextDocContent = lines.join('\n');
-        onChangeContent(activeDoc.id, nextDocContent);
+    const isNativeEditableTarget = (target: HTMLElement | null): boolean => {
+      const tag = target?.tagName?.toLowerCase();
+      return (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        tag === 'math-field' ||
+        Boolean(target?.closest('math-field'))
+      );
+    };
 
-        const pastedLines = pastedText.split('\n');
-        const targetLine = startLine + pastedLines.length - 1;
-        const targetRawOffset =
-          pastedLines.length === 1
-            ? beforeRaw.length + pastedLines[0].length
-            : pastedLines[pastedLines.length - 1].length;
+    const handleEditorCopy = useCallback(
+      (e: React.ClipboardEvent<HTMLDivElement>) => {
+        if (editorMode === 'raw') return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[role="dialog"]') || isNativeEditableTarget(target)) return;
 
-        const nextBlocks = parseMarkdownBlocks(nextDocContent, blockPlugins);
-        const targetBlock = nextBlocks.find(
-          (b) => targetLine >= b.startLine && targetLine <= b.endLine
-        );
-        const isInlineTarget =
-          targetBlock &&
-          targetBlock.startLine === targetLine &&
-          (targetBlock.type === 'paragraph' ||
-            targetBlock.type === 'empty' ||
-            targetBlock.type === 'heading' ||
-            targetBlock.type === 'bullet' ||
-            targetBlock.type === 'ordered' ||
-            targetBlock.type === 'task' ||
-            targetBlock.type === 'blockquote' ||
-            targetBlock.type === 'plugin-block');
+        const container = blocksContainerRef.current;
+        const sel = window.getSelection();
+        if (!container || !sel || sel.rangeCount === 0 || sel.isCollapsed) return;
 
-        if (isInlineTarget) {
-          focusBlockAt(targetLine, targetRawOffset);
-        } else {
-          setFocusedLine(null);
-          setFocusedRawOffset(null);
-          setPendingCaret(null);
+        const range = sel.getRangeAt(0);
+        if (
+          !container.contains(range.startContainer) &&
+          !container.contains(range.endContainer)
+        ) {
+          return;
         }
+
+        const resolved = resolveEditorSelection(
+          range,
+          container,
+          blocks,
+          lineElementsRef.current,
+          editorMode
+        );
+        if (!resolved || resolved.useNativeCopy || !resolved.markdown) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        e.clipboardData.setData('text/plain', resolved.markdown);
       },
-      [activeDoc.content, activeDoc.id, blockPlugins, focusBlockAt, onChangeContent]
+      [blocks, editorMode]
+    );
+
+    const handleEditorCut = useCallback(
+      (e: React.ClipboardEvent<HTMLDivElement>) => {
+        if (editorMode !== 'live') return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[role="dialog"]') || isNativeEditableTarget(target)) return;
+
+        const container = blocksContainerRef.current;
+        const sel = window.getSelection();
+        if (!container || !sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+
+        const range = sel.getRangeAt(0);
+        if (
+          !container.contains(range.startContainer) &&
+          !container.contains(range.endContainer)
+        ) {
+          return;
+        }
+
+        const resolved = resolveEditorSelection(
+          range,
+          container,
+          blocks,
+          lineElementsRef.current,
+          'live'
+        );
+        if (!resolved || resolved.useNativeCopy) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        e.clipboardData.setData('text/plain', resolved.markdown);
+        sel.removeAllRanges();
+        applyLiveTextPaste(
+          resolved.startBlock.startLine,
+          resolved.endBlock.endLine,
+          resolved.beforeRaw,
+          '',
+          resolved.afterRaw
+        );
+      },
+      [applyLiveTextPaste, blocks, editorMode]
+    );
+
+    const handleCutSelectionFromMenu = useCallback(
+      (markdown: string, cutRange: LiveCutRange) => {
+        if (editorMode !== 'live') return;
+        void navigator.clipboard?.writeText(markdown);
+        window.getSelection()?.removeAllRanges();
+        applyLiveTextPaste(
+          cutRange.startLine,
+          cutRange.endLine,
+          cutRange.beforeRaw,
+          '',
+          cutRange.afterRaw
+        );
+        onShowToast?.('Selection cut');
+      },
+      [applyLiveTextPaste, editorMode, onShowToast]
+    );
+
+    const handlePasteFromContextMenu = useCallback(
+      async (target: LivePasteTarget) => {
+        if (editorMode !== 'live') return;
+
+        const notifyBlocked = () => {
+          if (target.kind === 'range') {
+            focusBlockAt(target.fallbackFocusLine, target.fallbackFocusOffset);
+          }
+          const isMac =
+            typeof navigator !== 'undefined' &&
+            /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+          onShowToast?.(
+            isMac
+              ? 'Clipboard access blocked — press ⌘V to paste'
+              : 'Clipboard access blocked — press Ctrl+V to paste'
+          );
+        };
+
+        if (typeof navigator === 'undefined' || !navigator.clipboard) {
+          notifyBlocked();
+          return;
+        }
+
+        const extForMime = (mime: string): string => {
+          if (mime.includes('jpeg') || mime.includes('jpg')) return 'jpg';
+          if (mime.includes('webp')) return 'webp';
+          if (mime.includes('gif')) return 'gif';
+          return 'png';
+        };
+
+        // 1. Try Clipboard.read() first so pasted screenshots / images work as well as text
+        if (typeof navigator.clipboard.read === 'function') {
+          try {
+            const clipItems = await navigator.clipboard.read();
+            const imageFiles: File[] = [];
+            let plainText = '';
+
+            for (const item of clipItems) {
+              const imageType = item.types.find((t) => t.startsWith('image/'));
+              if (imageType) {
+                const blob = await item.getType(imageType);
+                imageFiles.push(
+                  new File([blob], `pasted-image.${extForMime(imageType)}`, {
+                    type: imageType,
+                  })
+                );
+                continue;
+              }
+              if (!plainText && item.types.includes('text/plain')) {
+                const blob = await item.getType('text/plain');
+                plainText = await blob.text();
+              }
+            }
+
+            if (imageFiles.length > 0) {
+              await handleImageFiles(imageFiles, target);
+              return;
+            }
+            if (plainText.length > 0) {
+              applyLivePasteToTarget(target, plainText);
+              return;
+            }
+            onShowToast?.('Clipboard is empty');
+            return;
+          } catch {
+            // Fall through to readText() in case read() is restricted or unsupported
+          }
+        }
+
+        // 2. Fallback to Clipboard.readText()
+        if (typeof navigator.clipboard.readText === 'function') {
+          try {
+            const plainText = await navigator.clipboard.readText();
+            if (plainText.length > 0) {
+              applyLivePasteToTarget(target, plainText);
+            } else {
+              onShowToast?.('Clipboard is empty');
+            }
+            return;
+          } catch {
+            notifyBlocked();
+            return;
+          }
+        }
+
+        notifyBlocked();
+      },
+      [applyLivePasteToTarget, editorMode, focusBlockAt, handleImageFiles, onShowToast]
     );
 
     const handleEditorPaste = useCallback(
@@ -443,13 +741,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         const dt = e.clipboardData;
         if (!dt) return;
 
-        const targetTag = target?.tagName?.toLowerCase();
-        const isNativeFormControl =
-          targetTag === 'input' ||
-          targetTag === 'textarea' ||
-          targetTag === 'select' ||
-          targetTag === 'math-field' ||
-          Boolean(target?.closest('math-field'));
+        const isNativeFormControl = isNativeEditableTarget(target);
         const isRawEditorTextarea = editorMode === 'raw' && target === rawTextareaRef.current;
 
         const imageFiles: File[] = [];
@@ -485,11 +777,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         const rawPlain = dt.getData('text/plain');
         if (!rawPlain) return;
         const normalized = rawPlain.replace(/\r\n?/g, '\n');
-        const firstPastedLine = normalized.split('\n')[0] || '';
-        const startsWithBlockSyntax =
-          /^(?:\s*[-*+]\s|\s*\d+\.\s|#{1,6}\s|>\s|```|\$\$|---\s*$|\*\*\*\s*$|___\s*$|\|.+|!\[[^\]]*\]\([^)]+\)\s*$)/.test(
-            firstPastedLine
-          );
+        const startsWithBlockSyntax = startsWithMarkdownBlockSyntax(normalized);
 
         const container = blocksContainerRef.current;
         const sel = window.getSelection();
@@ -502,31 +790,50 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             e.preventDefault();
             e.stopPropagation();
 
+            // If a non-collapsed range is selected inside the focused line, snap collapsed token edges cleanly
+            if (sel && sel.rangeCount > 0 && !sel.isCollapsed && container) {
+              const range = sel.getRangeAt(0);
+              const resolved = resolveEditorSelection(
+                range,
+                container,
+                blocks,
+                lineElementsRef.current,
+                'live'
+              );
+              if (resolved && !resolved.useNativeCopy) {
+                const effectiveBefore =
+                  resolved.canDropEmptyPrefix && startsWithBlockSyntax
+                    ? ''
+                    : resolved.beforeRaw;
+                sel.removeAllRanges();
+                applyLiveTextPaste(
+                  resolved.startBlock.startLine,
+                  resolved.endBlock.endLine,
+                  effectiveBefore,
+                  normalized,
+                  resolved.afterRaw
+                );
+                return;
+              }
+            }
+
             const curText = serializeInlineDomToMarkdown(lineEl);
             const hasPrefixInDom = lineEl.querySelector('[data-block-prefix]') !== null;
 
-            let selStart = curText.length;
-            let selEnd = curText.length;
+            let caretOffset = curText.length;
             if (sel && sel.rangeCount > 0) {
               const range = sel.getRangeAt(0);
-              if (lineEl.contains(range.startContainer) && lineEl.contains(range.endContainer)) {
-                const sOff = getMarkdownOffsetAtPoint(
+              if (lineEl.contains(range.startContainer)) {
+                caretOffset = getMarkdownOffsetAtPoint(
                   lineEl,
                   range.startContainer,
                   range.startOffset
                 ).mdOffset;
-                const eOff = getMarkdownOffsetAtPoint(
-                  lineEl,
-                  range.endContainer,
-                  range.endOffset
-                ).mdOffset;
-                selStart = Math.min(sOff, eOff);
-                selEnd = Math.max(sOff, eOff);
               }
             }
 
-            const beforeDom = curText.slice(0, selStart);
-            const afterDom = curText.slice(selEnd);
+            const beforeDom = curText.slice(0, caretOffset);
+            const afterDom = curText.slice(caretOffset);
             const dropEmptyBlockPrefix =
               !hasPrefixInDom &&
               Boolean(activeBlock.prefix) &&
@@ -562,65 +869,32 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             e.preventDefault();
             e.stopPropagation();
 
-            const startWrap = (
-              range.startContainer.nodeType === Node.ELEMENT_NODE
-                ? (range.startContainer as HTMLElement)
-                : range.startContainer.parentElement
-            )?.closest('[data-block-start]') as HTMLElement | null;
-            const endWrap = (
-              range.endContainer.nodeType === Node.ELEMENT_NODE
-                ? (range.endContainer as HTMLElement)
-                : range.endContainer.parentElement
-            )?.closest('[data-block-start]') as HTMLElement | null;
-
-            const startBlock = startWrap
-              ? blocks.find((b) => b.startLine === Number(startWrap.getAttribute('data-block-start')))
-              : undefined;
-            const endBlock = endWrap
-              ? blocks.find((b) => b.endLine === Number(endWrap.getAttribute('data-block-end')))
-              : undefined;
-
+            const resolved = resolveEditorSelection(
+              range,
+              container,
+              blocks,
+              lineElementsRef.current,
+              'live'
+            );
             sel.removeAllRanges();
 
-            if (!startBlock || !endBlock) {
+            if (!resolved) {
               const lines = activeDoc.content.split('\n');
               applyLiveTextPaste(0, Math.max(0, lines.length - 1), '', normalized, '');
               return;
             }
 
-            const startInlineEl = lineElementsRef.current.get(startBlock.startLine);
-            const endInlineEl = lineElementsRef.current.get(endBlock.startLine);
-
-            let beforeRaw = '';
-            if (startInlineEl && startInlineEl.contains(range.startContainer)) {
-              const { mdOffset } = getMarkdownOffsetAtPoint(
-                startInlineEl,
-                range.startContainer,
-                range.startOffset
-              );
-              const beforeText = startBlock.content.slice(0, mdOffset);
-              const keepPrefix =
-                beforeText.length > 0 ||
-                (startBlock.startLine === endBlock.startLine && !startsWithBlockSyntax);
-              beforeRaw = keepPrefix ? reconstructRawLine(startBlock, beforeText) : '';
-            }
-
-            let afterRaw = '';
-            if (endInlineEl && endInlineEl.contains(range.endContainer)) {
-              const { mdOffset } = getMarkdownOffsetAtPoint(
-                endInlineEl,
-                range.endContainer,
-                range.endOffset
-              );
-              afterRaw = endBlock.content.slice(mdOffset);
-            }
+            const effectiveBefore =
+              resolved.canDropEmptyPrefix && startsWithBlockSyntax
+                ? ''
+                : resolved.beforeRaw;
 
             applyLiveTextPaste(
-              startBlock.startLine,
-              endBlock.endLine,
-              beforeRaw,
+              resolved.startBlock.startLine,
+              resolved.endBlock.endLine,
+              effectiveBefore,
               normalized,
-              afterRaw
+              resolved.afterRaw
             );
             return;
           }
@@ -741,12 +1015,29 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             targetEl,
             block,
             position,
+            blocks,
+            editorMode,
             blocksContainerRef.current,
             lineElementsRef.current
           )
         );
       },
-      []
+      [blocks, editorMode]
+    );
+
+    const openCanvasContextMenu = useCallback(
+      (position: { x: number; y: number }) => {
+        setEditorContextMenu(
+          buildCanvasContextMenuState(
+            position,
+            blocks,
+            editorMode,
+            blocksContainerRef.current,
+            lineElementsRef.current
+          )
+        );
+      },
+      [blocks, editorMode]
     );
 
     const hrLongPress = useLongPressContextMenu<MarkdownBlock>({
@@ -757,7 +1048,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
 
     const canvasLongPress = useLongPressContextMenu<null>({
       onLongPress: (_payload, position) => {
-        setEditorContextMenu({ kind: 'canvas', position });
+        openCanvasContextMenu(position);
       },
     });
 
@@ -779,6 +1070,10 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       insertMathAtEnd: commands.insertMathAtEnd,
       insertDividerAtEnd: commands.insertDividerAtEnd,
       onOpenInsertImage: openInsertImageModal,
+      onCutSelection: handleCutSelectionFromMenu,
+      onPasteFromContextMenu: (target) => {
+        void handlePasteFromContextMenu(target);
+      },
       onWikiLinkClick,
       onShowToast,
       onAskAiSelection,
@@ -823,13 +1118,15 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
 
     return (
       <div
+        onCopy={handleEditorCopy}
+        onCut={handleEditorCut}
         onPaste={handleEditorPaste}
         onDragEnter={handleEditorDragEnter}
         onDragOver={handleEditorDragOver}
         onDragLeave={handleEditorDragLeave}
         onDrop={handleEditorDrop}
         className={`relative w-full max-w-[740px] mx-auto px-5 sm:px-8 pt-6 sm:pt-10 ${
-          editorMode === 'raw' ? 'flex-1 shrink-0 flex flex-col pb-4' : 'shrink-0 pb-28'
+          editorMode === 'raw' ? 'flex-[1_0_auto] flex flex-col pb-4' : 'shrink-0 pb-28'
         } ${fontBodyClass}`}
       >
         {isDragOverImage && (
@@ -868,7 +1165,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             onKeyDown={handleRawKeyDown}
             placeholder="Write markdown..."
             aria-label="Raw markdown source editor"
-            className="flex-1 shrink-0 w-full min-h-[240px] pb-24 overflow-hidden bg-transparent font-mono text-sm leading-[1.7] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#A3A3A3] sepia:placeholder:text-[#9E8B74] dark:placeholder:text-[#52525B] resize-none focus:outline-none"
+            className="flex-[1_0_auto] w-full min-h-[240px] pb-24 overflow-hidden bg-transparent font-mono text-sm leading-[1.7] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#A3A3A3] sepia:placeholder:text-[#9E8B74] dark:placeholder:text-[#52525B] resize-none focus:outline-none"
           />
         ) : (
           <div
@@ -897,7 +1194,16 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
                   <span className="h-[1.5px] w-full rounded-full bg-[var(--folio-accent)]/45 opacity-0 group-hover:opacity-100 transition-opacity" />
                 </div>
               )}
-            {blocks.map((block, idx) => {
+            {renderableGroups.map((group) => {
+              if (group.kind !== 'single') {
+                return (
+                  <React.Fragment key={group.key}>
+                    {renderEditorBlockGroup(group, blockRendererCtx)}
+                  </React.Fragment>
+                );
+              }
+
+              const { block, idx } = group;
               const isStructured =
                 block.type === 'table' ||
                 block.type === 'math-block' ||
@@ -912,8 +1218,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
                 (!nextBlock || nextBlock.type !== 'empty');
 
               return (
-                <React.Fragment key={block.id}>
-                  {renderEditorBlock(block, idx, blockRendererCtx)}
+                <React.Fragment key={group.key}>
+                  {renderEditorBlockGroup(group, blockRendererCtx)}
                   {showAfterGap && (
                     <div
                       onClick={(e) => {
@@ -938,10 +1244,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setEditorContextMenu({
-                    kind: 'canvas',
-                    position: { x: e.clientX, y: e.clientY },
-                  });
+                  openCanvasContextMenu({ x: e.clientX, y: e.clientY });
                 }}
                 onTouchStart={(e) => canvasLongPress.onTouchStart(e, null)}
                 onTouchMove={canvasLongPress.onTouchMove}
