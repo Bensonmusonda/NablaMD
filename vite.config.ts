@@ -157,6 +157,10 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    optimizeDeps: {
+      // Pre-scan dynamically imported route roots so dev requests never hit mid-load 504 dep re-optimization.
+      entries: ['index.html', 'src/App.tsx', 'src/components/SharedNotePage.tsx'],
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
