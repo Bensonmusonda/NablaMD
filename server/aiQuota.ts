@@ -133,6 +133,7 @@ export interface UserUsageSummary {
   maxInputChars: number;
   maxImageBytes: number;
   maxTotalImageBytes: number;
+  noteContentChars: number;
 }
 
 export async function getUserUsageSummary(uid: string, plan: PlanId): Promise<UserUsageSummary> {
@@ -156,6 +157,7 @@ export async function getUserUsageSummary(uid: string, plan: PlanId): Promise<Us
     maxInputChars: AI_LIMITS_CONFIG.maxInputChars,
     maxImageBytes: AI_LIMITS_CONFIG.maxImageBytes,
     maxTotalImageBytes: AI_LIMITS_CONFIG.photoToNote.maxTotalImageBytes,
+    noteContentChars: AI_LIMITS_CONFIG.contextLimits.noteContentChars,
   };
 }
 

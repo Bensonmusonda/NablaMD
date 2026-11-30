@@ -78,6 +78,15 @@ export interface AiLimitsConfig {
     maxTotalImageBytes: number;
     maxImageDimensionPx: number;
   };
+  editNote: {
+    maxEdits: number;
+    maxFindChars: number;
+    maxReplaceChars: number;
+    maxAnchorChars: number;
+    maxInsertChars: number;
+    maxNoteChars: number;
+    maxMessageChars: number;
+  };
 }
 
 const DEFAULT_MODEL_ID = 'gemini-4-hydrogen';
@@ -158,5 +167,14 @@ export const AI_LIMITS_CONFIG: AiLimitsConfig = {
     additionalImageCost: 2,
     maxTotalImageBytes: 5 * 1024 * 1024, // 5 MiB total decoded (~6.7 MB base64, safely under 8mb JSON body cap)
     maxImageDimensionPx: 1600,
+  },
+  editNote: {
+    maxEdits: 20,
+    maxFindChars: 2_000,
+    maxReplaceChars: 4_000,
+    maxAnchorChars: 2_000,
+    maxInsertChars: 4_000,
+    maxNoteChars: 120,
+    maxMessageChars: 300,
   },
 };

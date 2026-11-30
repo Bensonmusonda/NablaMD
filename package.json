@@ -13,6 +13,7 @@
     "test:latex": "npx tsx --test src/lib/latexExport.test.ts",
     "test:versions": "npx tsx --test server/noteVersions.test.ts",
     "test:photo": "npx tsx --test server/photoToNote.test.ts",
+    "test:edits": "npx tsx --test server/editNote.test.ts",
     "test:headers": "npx tsx --test server/securityHeaders.test.ts",
     "test:shares": "npx tsx --test server/shares.test.ts",
     "test:xss": "npx tsx --test src/components/SharedMarkdownRenderer.test.tsx src/lib/safeUrl.test.ts",

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { createNoteVersionSnapshot } from '../lib/noteVersions';
 
 const AUTO_SNAPSHOT_INTERVAL_MS = 10 * 60 * 1000; // At most once per 10 minutes of editing
@@ -10,6 +10,12 @@ interface DocAutoState {
   baselineContent: string;
   lastSnapshotAt: number;
   inFlight: boolean;
+}
+
+export interface AutoSnapshotCaptureResult {
+  ok: boolean;
+  skipped?: boolean;
+  warning?: string;
 }
 
 function isMeaningfulContentChange(previous: string, current: string): boolean {
@@ -47,6 +53,9 @@ function isMeaningfulContentChange(previous: string, current: string): boolean {
  * changes meaningfully (>= 40 changed chars or >= 2 line delta) and typing pauses for 4s.
  * The first meaningful edit in a session snapshots after 4s idle; subsequent auto
  * snapshots for the same note are throttled to at most once every 10 minutes.
+ *
+ * Also returns `captureAutoSnapshotNow` for explicit pre-AI-edit snapshots (bypassing the
+ * 10-minute throttle for that call only, while remaining evictable, unpinned, and hash-deduped).
  */
 export function useAutoVersionSnapshot(params: {
   enabled: boolean;
@@ -54,11 +63,18 @@ export function useAutoVersionSnapshot(params: {
   content: string | undefined;
   flushDocumentNow: (docId: string) => Promise<void>;
   baselineResetTick?: number;
-}): void {
+}): {
+  captureAutoSnapshotNow: (targetDocId: string) => Promise<AutoSnapshotCaptureResult>;
+} {
   const { enabled, docId, content, flushDocumentNow, baselineResetTick = 0 } = params;
   const stateByDocRef = useRef<Map<string, DocAutoState>>(new Map());
   const lastResetTickRef = useRef<number>(baselineResetTick);
   const timerRef = useRef<number | null>(null);
+  const latestDocRef = useRef<{ docId: string | undefined; content: string | undefined }>({
+    docId,
+    content,
+  });
+  latestDocRef.current = { docId, content };
 
   useEffect(() => {
     if (timerRef.current !== null) {
@@ -131,4 +147,53 @@ export function useAutoVersionSnapshot(params: {
       }
     };
   }, [baselineResetTick, content, docId, enabled, flushDocumentNow]);
+
+  const captureAutoSnapshotNow = useCallback(
+    async (targetDocId: string): Promise<AutoSnapshotCaptureResult> => {
+      if (!targetDocId) {
+        return { ok: false, warning: 'Could not save a version snapshot before applying.' };
+      }
+      if (!enabled || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        return {
+          ok: false,
+          warning: 'Offline — backup version skipped before applying edit.',
+        };
+      }
+
+      let docState = stateByDocRef.current.get(targetDocId);
+      if (!docState) {
+        docState = {
+          baselineContent:
+            latestDocRef.current.docId === targetDocId ? (latestDocRef.current.content ?? '') : '',
+          lastSnapshotAt: 0,
+          inFlight: false,
+        };
+        stateByDocRef.current.set(targetDocId, docState);
+      }
+
+      const snapshotContent =
+        latestDocRef.current.docId === targetDocId
+          ? (latestDocRef.current.content ?? docState.baselineContent)
+          : docState.baselineContent;
+
+      docState.inFlight = true;
+      try {
+        await flushDocumentNow(targetDocId);
+        const res = await createNoteVersionSnapshot(targetDocId, 'auto');
+        docState.baselineContent = snapshotContent;
+        docState.lastSnapshotAt = Date.now();
+        return { ok: true, skipped: res.skipped };
+      } catch {
+        return {
+          ok: false,
+          warning: 'Could not save a backup version before applying — edit still allowed.',
+        };
+      } finally {
+        docState.inFlight = false;
+      }
+    },
+    [enabled, flushDocumentNow]
+  );
+
+  return { captureAutoSnapshotNow };
 }

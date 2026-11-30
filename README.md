@@ -33,6 +33,7 @@ Per-plan quotas and feature flags live in `shared/plans.ts` (shared between clie
 npm run test:latex     # Markdown-to-LaTeX security & formatting tests
 npm run test:versions  # Server-side version cap, pinning, dedupe, concurrency & cascade delete tests
 npm run test:photo     # Photo-to-note action whitelist, magic-byte validation, cost, refund & [unclear] tests
+npm run test:edits     # AI edit proposals schema, server validation, refund matrix, prompt-injection & applyEditToText tests
 npm run test:headers   # Helmet Referrer-Policy, /s/* no-referrer/no-store/noindex & report-only CSP checks
 npm run test:shares    # Public share link token entropy, Pro gating, concurrency, generic 404, cascade & rate limits
 npm run test:xss       # SharedMarkdownRenderer XSS/nested-emphasis & editor URL scheme allowlist checks

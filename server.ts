@@ -10,6 +10,7 @@ import { getPlanLimits } from './shared/plans.ts';
 import { AI_LIMITS_CONFIG } from './server/aiLimits.ts';
 import {
   type AiChatRequestBody,
+  parseAndValidateEditNoteOutput,
   prepareAiChatRequest,
 } from './server/aiChatLogic.ts';
 import {
@@ -1366,7 +1367,10 @@ async function startServer() {
     const body = (req.body || {}) as AiChatRequestBody;
     const preparedResult = prepareAiChatRequest(body);
     if (!preparedResult.ok) {
-      res.status(preparedResult.status).json({ error: preparedResult.error });
+      res.status(preparedResult.status).json({
+        error: preparedResult.error,
+        ...(preparedResult.code ? { code: preparedResult.code } : {}),
+      });
       return;
     }
     const prepared = preparedResult.value;
@@ -1486,6 +1490,186 @@ async function startServer() {
     const maxCapturedReplyChars = AI_LIMITS_CONFIG.titleGeneration.maxCapturedReplyChars;
 
     try {
+      if (requestAction === 'editNote' && prepared.editContext) {
+        let rawJsonText = '';
+
+        for (let attempt = 1; attempt <= AI_LIMITS_CONFIG.maxRetryAttempts; attempt += 1) {
+          if (clientClosed || timedOut) break;
+          try {
+            const response = await ai.models.generateContent({
+              model: AI_LIMITS_CONFIG.modelId,
+              contents,
+              config: {
+                systemInstruction,
+                maxOutputTokens: AI_LIMITS_CONFIG.maxOutputTokens,
+                thinkingConfig: {
+                  thinkingLevel,
+                },
+                responseMimeType: prepared.responseMimeType,
+                responseSchema: prepared.responseSchema,
+                abortSignal: abortController.signal,
+              },
+            });
+
+            if (response.usageMetadata) {
+              usageMeta = {
+                promptTokenCount: response.usageMetadata.promptTokenCount,
+                candidatesTokenCount: response.usageMetadata.candidatesTokenCount,
+                thoughtsTokenCount: response.usageMetadata.thoughtsTokenCount,
+                totalTokenCount: response.usageMetadata.totalTokenCount,
+              };
+            }
+            rawJsonText = typeof response.text === 'string' ? response.text : '';
+            lastErr = null;
+            break;
+          } catch (err) {
+            if (clientClosed) break;
+            lastErr = timedOut
+              ? Object.assign(new Error('AI_REQUEST_TIMEOUT'), { name: 'TimeoutError' })
+              : err;
+            if (timedOut) break;
+            const info = extractUpstreamError(err);
+            const canRetry = info.retryable && attempt < AI_LIMITS_CONFIG.maxRetryAttempts;
+            if (canRetry) {
+              const delayMs =
+                attempt === 1
+                  ? AI_LIMITS_CONFIG.retryBackoffMs[0]
+                  : AI_LIMITS_CONFIG.retryBackoffMs[1];
+              sendEvent({
+                type: 'status',
+                message: `High demand — retrying (${attempt + 1}/${AI_LIMITS_CONFIG.maxRetryAttempts})…`,
+              });
+              try {
+                await sleepWithAbort(delayMs, abortController.signal);
+              } catch {
+                break;
+              }
+              continue;
+            }
+            break;
+          }
+        }
+
+        const hasUpstreamFailure = Boolean(lastErr) || timedOut;
+        const validation =
+          !clientClosed && !hasUpstreamFailure
+            ? parseAndValidateEditNoteOutput(rawJsonText, prepared.editContext)
+            : null;
+        const isEmpty = validation !== null && !validation.ok && validation.reason === 'empty';
+        const isInvalidJson =
+          validation !== null && !validation.ok && validation.reason === 'invalid_json';
+        const isZeroValidEdits =
+          validation !== null && validation.ok && validation.edits.length === 0;
+
+        // Refund on Gemini error, timeout, empty response, invalid JSON, or zero valid edits
+        // while the client is still connected. Never refund on client abort.
+        const shouldRefund =
+          !clientClosed &&
+          (hasUpstreamFailure || isEmpty || isInvalidJson || isZeroValidEdits);
+        let refunded = false;
+
+        if (shouldRefund) {
+          try {
+            await refundCredits(reservation);
+            refunded = true;
+          } catch (refundErr) {
+            console.error('Failed to refund AI credits:', refundErr);
+          }
+        }
+
+        const logStatus = clientClosed
+          ? 'client_disconnected'
+          : timedOut
+            ? 'timeout'
+            : lastErr
+              ? 'error'
+              : isEmpty
+                ? 'empty'
+                : isInvalidJson
+                  ? 'invalid_json'
+                  : isZeroValidEdits
+                    ? 'zero_valid_edits'
+                    : 'ok';
+
+        console.log(
+          JSON.stringify({
+            event: 'ai_chat_usage',
+            uid: user.uid,
+            plan: reservation.plan,
+            action,
+            requestAction,
+            imageCount: 0,
+            cost,
+            refunded,
+            validEdits: validation && validation.ok ? validation.edits.length : 0,
+            droppedEdits: validation && validation.ok ? validation.dropped : 0,
+            model: AI_LIMITS_CONFIG.modelId,
+            durationMs: Date.now() - requestStartedAt,
+            promptTokenCount: usageMeta?.promptTokenCount ?? null,
+            candidatesTokenCount: usageMeta?.candidatesTokenCount ?? null,
+            thoughtsTokenCount: usageMeta?.thoughtsTokenCount ?? null,
+            totalTokenCount: usageMeta?.totalTokenCount ?? null,
+            status: logStatus,
+          })
+        );
+
+        if (!clientClosed) {
+          clearTimeout(requestTimeout);
+          const effectiveCreditsUsed = refunded
+            ? Math.max(0, reservation.creditsUsed - reservation.cost)
+            : reservation.creditsUsed;
+          const effectiveRemaining = refunded
+            ? Math.min(reservation.creditsLimit, reservation.remaining + reservation.cost)
+            : reservation.remaining;
+
+          if (timedOut) {
+            sendEvent({
+              type: 'error',
+              status: 504,
+              message:
+                'The assistant request timed out. Your credits were refunded — please try again.',
+            });
+          } else if (lastErr) {
+            console.error('AI upstream error (editNote):', lastErr);
+            const info = extractUpstreamError(lastErr);
+            sendEvent({ type: 'error', status: info.status, message: info.message });
+          } else if (isEmpty) {
+            sendEvent({
+              type: 'error',
+              status: 502,
+              message:
+                'The assistant returned an empty response. Your credits were refunded — please try again.',
+            });
+          } else if (isInvalidJson || !validation || !validation.ok) {
+            sendEvent({
+              type: 'error',
+              status: 502,
+              message:
+                'The assistant returned an unreadable edit format. Your credits were refunded — please try again.',
+            });
+          } else {
+            sendEvent({
+              type: 'edits',
+              edits: validation.edits,
+              dropped: validation.dropped,
+              ...(validation.message ? { message: validation.message } : {}),
+              refunded,
+            });
+            sendEvent({ type: 'done' });
+          }
+
+          sendEvent({
+            type: 'usage',
+            remaining: effectiveRemaining,
+            limit: reservation.creditsLimit,
+            creditsUsed: effectiveCreditsUsed,
+            resetsAt: reservation.resetsAt,
+          });
+          res.end();
+        }
+        return;
+      }
+
       for (let attempt = 1; attempt <= AI_LIMITS_CONFIG.maxRetryAttempts; attempt += 1) {
         if (clientClosed || timedOut) break;
         try {

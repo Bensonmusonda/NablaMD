@@ -59,6 +59,12 @@ import { useAutoVersionSnapshot } from './hooks/useAutoVersionSnapshot';
 import { usePlan } from './hooks/usePlan';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { useVisualViewportKeyboard } from './hooks/useVisualViewportKeyboard';
+import {
+  applyEditToText,
+  NOTE_CHANGED_ERROR_MESSAGE,
+  type AiNoteEdit,
+  type TextRange,
+} from './lib/aiEdits';
 import { downloadLatexFile } from './lib/latexExport';
 import { downloadMarkdownFile } from './lib/localDirectory';
 import { createNoteVersionSnapshot, VersionApiError } from './lib/noteVersions';
@@ -230,14 +236,54 @@ function FolioWorkspaceShell() {
   }, [activeDocument, getLimit, sharesEnabled]);
 
   const editorRef = useRef<LiveMarkdownEditorHandle | null>(null);
+  const activeDocRef = useRef(activeDocument);
+  activeDocRef.current = activeDocument;
+  const editorModeRef = useRef(editorMode);
+  editorModeRef.current = editorMode;
 
-  useAutoVersionSnapshot({
+  const { captureAutoSnapshotNow } = useAutoVersionSnapshot({
     enabled: Boolean(user?.emailVerified && isOnline),
     docId: activeDocument?.id,
     content: activeDocument?.content,
     flushDocumentNow,
     baselineResetTick: autoSnapshotResetTick,
   });
+
+  const handleApplyAiEdit = React.useCallback(
+    (
+      targetDocId: string,
+      edit: AiNoteEdit,
+      allowedRange?: TextRange
+    ): { ok: true; nextAllowedRange?: TextRange } | { ok: false; message: string } => {
+      const currentDoc = activeDocRef.current;
+      if (!currentDoc || currentDoc.id !== targetDocId) {
+        return { ok: false, message: NOTE_CHANGED_ERROR_MESSAGE };
+      }
+      if (editorModeRef.current === 'read') {
+        return { ok: false, message: 'Switch out of Read mode to apply edits' };
+      }
+
+      const result = applyEditToText(currentDoc.content, edit, allowedRange);
+      if (!result.ok) {
+        return { ok: false, message: result.message };
+      }
+
+      const applied =
+        editorRef.current?.replaceSelection(result.replacement, {
+          docId: currentDoc.id,
+          text: result.expectedText,
+          mode: editorModeRef.current,
+          rawRange: { start: result.spliceStart, end: result.spliceEnd },
+        }) ?? false;
+
+      if (!applied) {
+        return { ok: false, message: NOTE_CHANGED_ERROR_MESSAGE };
+      }
+
+      return { ok: true, nextAllowedRange: result.nextAllowedRange };
+    },
+    []
+  );
 
   const handleQuickSaveVersion = React.useCallback(async () => {
     if (!activeDocument) return;
@@ -888,6 +934,8 @@ function FolioWorkspaceShell() {
           updateDocumentContent(docId, previousContent);
           showToast('Rolled back assistant change');
         }}
+        onSnapshotBeforeAiEdit={captureAutoSnapshotNow}
+        onApplyAiEdit={handleApplyAiEdit}
       />
 
       {/* Unified Settings Modal */}

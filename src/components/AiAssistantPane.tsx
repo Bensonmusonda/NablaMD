@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { countUnclearMarkers } from '../../shared/unclearMarkers';
 import { useFolio } from '../context/FolioContext';
+import type { AutoSnapshotCaptureResult } from '../hooks/useAutoVersionSnapshot';
 import {
   AiChatSummary,
   deleteUserAiChat,
@@ -52,9 +53,18 @@ import {
   renameUserAiChat,
   subscribeUserAiChats,
 } from '../lib/aiChats';
+import {
+  resolvePinnedSelectionRange,
+  type AiNoteEdit,
+  type TextRange,
+} from '../lib/aiEdits';
 import { downscaleImageForVision } from '../lib/imageDownscale';
 import { compileActivePlugins } from '../lib/pluginEngine';
 import { AiAssistantIcon } from './AiAssistantIcon';
+import {
+  AiEditProposalCards,
+  type EditProposalBatchState,
+} from './AiEditProposalCards';
 import { AiMarkdownMessage } from './AiMarkdownMessage';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { EditorSelectionSnapshot } from './LiveMarkdownEditor';
@@ -62,7 +72,7 @@ import { EditorSelectionSnapshot } from './LiveMarkdownEditor';
 export type AiContextScope = 'note' | 'selection' | 'workspace';
 export type AiReasoningMode = 'quick' | 'deep';
 export type AiApplyMode = 'insert' | 'replace-selection' | 'replace-note' | 'prepend-properties';
-export type AiServerAction = 'chat' | 'photoToNote';
+export type AiServerAction = 'chat' | 'photoToNote' | 'editNote';
 
 interface MessageRollbackState {
   docId: string;
@@ -87,6 +97,7 @@ interface AiChatMessage {
   imagePreviewUrls?: string[];
   retryImages?: AttachedImageDraft[];
   rollback?: MessageRollbackState;
+  editProposal?: EditProposalBatchState;
   seq: number;
 }
 
@@ -105,6 +116,7 @@ interface AiUsageState {
   maxInputChars: number;
   maxImageBytes: number;
   maxTotalImageBytes?: number;
+  noteContentChars?: number;
 }
 
 interface AttachedImageDraft {
@@ -139,6 +151,12 @@ interface AiAssistantPaneProps {
   onReplaceEntireNote: (markdown: string) => void | Promise<void>;
   onPrependProperties: (frontmatter: string) => void;
   onRollbackDocumentContent: (docId: string, previousContent: string) => void;
+  onSnapshotBeforeAiEdit: (docId: string) => Promise<AutoSnapshotCaptureResult>;
+  onApplyAiEdit: (
+    docId: string,
+    edit: AiNoteEdit,
+    allowedRange?: TextRange
+  ) => { ok: true; nextAllowedRange?: TextRange } | { ok: false; message: string };
 }
 
 const PANE_WIDTH_STORAGE_KEY = 'folio_ai_pane_width';
@@ -149,6 +167,8 @@ const DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_IMAGES_PER_REQUEST = 5;
 const DEFAULT_ADDITIONAL_IMAGE_COST = 2;
+const DEFAULT_NOTE_CONTENT_CHARS = 24_000;
+const DEFAULT_SELECTED_TEXT_CHARS = 6_000;
 
 function loadStoredPaneWidth(): number {
   try {
@@ -335,6 +355,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   onReplaceEntireNote,
   onPrependProperties,
   onRollbackDocumentContent,
+  onSnapshotBeforeAiEdit,
+  onApplyAiEdit,
 }) => {
   const {
     user,
@@ -380,6 +402,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   const [draggedImageIdx, setDraggedImageIdx] = useState<number | null>(null);
   const [unclearNavByMsgId, setUnclearNavByMsgId] = useState<Record<string, number>>({});
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isApplyingEdits, setIsApplyingEdits] = useState(false);
   const [showActionsBar, setShowActionsBar] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -588,15 +611,32 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
   const maxImagesPerRequest = usage?.maxImagesPerRequest ?? DEFAULT_MAX_IMAGES_PER_REQUEST;
   const additionalImageCost = usage?.additionalImageCost ?? DEFAULT_ADDITIONAL_IMAGE_COST;
+  const noteContentCharsLimit = usage?.noteContentChars ?? DEFAULT_NOTE_CONTENT_CHARS;
+  const isEditMode = composerAction === 'editNote';
+  const isNoteTooLongForEdit = Boolean(
+    activeDocument && activeDocument.content.length > noteContentCharsLimit
+  );
+  const isSelectionTooLongForEdit = Boolean(
+    scope === 'selection' &&
+      pinnedSelection &&
+      pinnedSelection.text.length > DEFAULT_SELECTED_TEXT_CHARS
+  );
+  const editBlockedReason = !activeDocument
+    ? 'Open a note to propose AI edits'
+    : isNoteTooLongForEdit
+      ? 'Note too long for AI edits'
+      : isSelectionTooLongForEdit
+        ? 'Selection too long for AI edits'
+        : null;
 
   const currentEstimatedCost = useMemo(() => {
     const costs = usage?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 };
-    if (attachedImages.length > 0) {
+    if (composerAction !== 'editNote' && attachedImages.length > 0) {
       return costs.vision + additionalImageCost * (attachedImages.length - 1);
     }
     if (reasoning === 'deep') return costs.deepReasoning;
     return costs.chat;
-  }, [additionalImageCost, attachedImages.length, reasoning, usage?.actionCosts]);
+  }, [additionalImageCost, attachedImages.length, composerAction, reasoning, usage?.actionCosts]);
 
   const filteredChats = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -764,10 +804,29 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     ];
   }, [chatMenuState, handleDeleteSavedChat]);
 
-  const openImagePicker = useCallback((mode: AiServerAction) => {
+  const openImagePicker = useCallback((mode: 'chat' | 'photoToNote') => {
     pendingPickerModeRef.current = mode;
+    if (composerAction === 'editNote') {
+      setComposerAction(mode);
+    }
     imageInputRef.current?.click();
-  }, []);
+  }, [composerAction]);
+
+  const toggleEditMode = useCallback(
+    (enable: boolean) => {
+      if (enable) {
+        setAttachedImages([]);
+        setComposerAction('editNote');
+        if (scope === 'workspace') {
+          setScope(pinnedSelection?.text.trim() ? 'selection' : 'note');
+        }
+      } else if (composerAction === 'editNote') {
+        setComposerAction('chat');
+      }
+      requestAnimationFrame(() => inputRef.current?.focus());
+    },
+    [composerAction, pinnedSelection, scope]
+  );
 
   const removeAttachedImage = useCallback((imageId: string) => {
     setAttachedImages((prev) => {
@@ -918,10 +977,16 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         imagesOverride?: AttachedImageDraft[];
       }
     ) => {
-      const pendingImages = options?.imagesOverride ?? attachedImages;
       const resolvedRequestAction: AiServerAction =
         options?.requestAction ??
-        (pendingImages.length > 0 && composerAction === 'photoToNote' ? 'photoToNote' : 'chat');
+        (composerAction === 'editNote'
+          ? 'editNote'
+          : (options?.imagesOverride ?? attachedImages).length > 0 &&
+              composerAction === 'photoToNote'
+            ? 'photoToNote'
+            : 'chat');
+      const pendingImages =
+        resolvedRequestAction === 'editNote' ? [] : (options?.imagesOverride ?? attachedImages);
 
       const trimmed = userText.trim();
       const canSubmitEmptyText = resolvedRequestAction === 'photoToNote' && pendingImages.length > 0;
@@ -938,10 +1003,53 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         return;
       }
 
+      if (resolvedRequestAction === 'editNote') {
+        if (!activeDocument) {
+          showToast('Open a note to propose AI edits');
+          return;
+        }
+        if (activeDocument.content.length > noteContentCharsLimit) {
+          showToast('Note too long for AI edits');
+          return;
+        }
+        if (scope === 'workspace') {
+          showToast('AI edits apply to the current note or selection');
+          return;
+        }
+      }
+
       const selectionSnapshot =
         scope === 'selection' && pinnedSelection?.text.trim() ? pinnedSelection : null;
 
-      const prior = options?.baseMessages ?? messages;
+      if (resolvedRequestAction === 'editNote' && scope === 'selection') {
+        if (!selectionSnapshot) {
+          showToast('Select text in the note before requesting selection edits');
+          return;
+        }
+        if (selectionSnapshot.text.length > DEFAULT_SELECTED_TEXT_CHARS) {
+          showToast('Selection too long for AI edits');
+          return;
+        }
+      }
+
+      const editScope: 'note' | 'selection' =
+        scope === 'selection' && selectionSnapshot ? 'selection' : 'note';
+      const proposalDocId = activeDocument?.id ?? '';
+      const proposalDocTitle = activeDocument?.title ?? 'Untitled Note';
+      const pinnedAllowedRange =
+        resolvedRequestAction === 'editNote' &&
+        editScope === 'selection' &&
+        activeDocument &&
+        selectionSnapshot
+          ? (resolvePinnedSelectionRange(activeDocument.content, selectionSnapshot) ?? undefined)
+          : undefined;
+
+      // Mark any prior edit proposals inactive as soon as a new request is sent
+      const prior = (options?.baseMessages ?? messages).map((m) =>
+        m.editProposal && !m.editProposal.superseded
+          ? { ...m, editProposal: { ...m.editProposal, superseded: true } }
+          : m
+      );
       const nextSeq = prior.length > 0 ? Math.max(...prior.map((m) => m.seq)) + 1 : 0;
 
       const userMsgId = makeChatEntityId('u');
@@ -952,7 +1060,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           ? pendingImages.length > 1
             ? `Photo to note (${pendingImages.length} images)`
             : 'Photo to note'
-          : undefined);
+          : resolvedRequestAction === 'editNote'
+            ? editScope === 'selection'
+              ? 'Propose edits (selection)'
+              : 'Propose edits'
+            : undefined);
 
       const displayPromptText =
         trimmed ||
@@ -988,11 +1100,13 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         preferredApply: resolvedPreferredApply,
         selectionUsed: selectionSnapshot,
         statusNotice:
-          resolvedRequestAction === 'photoToNote'
-            ? pendingImages.length > 1
-              ? `Transcribing ${pendingImages.length} photos…`
-              : 'Transcribing photo…'
-            : undefined,
+          resolvedRequestAction === 'editNote'
+            ? 'Drafting edit proposals…'
+            : resolvedRequestAction === 'photoToNote'
+              ? pendingImages.length > 1
+                ? `Transcribing ${pendingImages.length} photos…`
+                : 'Transcribing photo…'
+              : undefined,
         seq: nextSeq + 1,
       };
 
@@ -1001,14 +1115,18 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           ? trimmed
             ? [{ role: 'user' as const, text: trimmed }]
             : []
-          : [...prior, userMessage]
-              .filter((m) => m.text.trim().length > 0 && !m.error)
-              .map((m) => ({ role: m.role, text: m.text }));
+          : resolvedRequestAction === 'editNote'
+            ? [{ role: 'user' as const, text: trimmed }]
+            : [...prior, userMessage]
+                .filter((m) => m.text.trim().length > 0 && !m.error && !m.editProposal)
+                .map((m) => ({ role: m.role, text: m.text }));
 
       setMessages([...prior, userMessage, modelPlaceholder]);
       setPromptInput('');
       setAttachedImages([]);
-      setComposerAction('chat');
+      if (resolvedRequestAction !== 'editNote') {
+        setComposerAction('chat');
+      }
       if (inputRef.current) {
         inputRef.current.style.height = 'auto';
       }
@@ -1019,7 +1137,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       abortRef.current = controller;
 
       const workspaceNotesPayload =
-        scope === 'workspace'
+        resolvedRequestAction !== 'editNote' && scope === 'workspace'
           ? workspaceDocs
               .filter((d) => d.id !== activeDocument?.id && d.content.trim().length > 0)
               .slice(0, 14)
@@ -1045,7 +1163,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           signal: controller.signal,
           body: JSON.stringify({
             messages: historyForApi,
-            scope,
+            scope: resolvedRequestAction === 'editNote' ? editScope : scope,
             reasoning,
             action: resolvedRequestAction,
             actionLabel: resolvedActionLabel,
@@ -1065,7 +1183,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               : null,
             selectedText: selectionSnapshot?.text,
             workspaceName: activeWorkspace?.name,
-            workspaceTitles: workspaceDocs.map((d) => d.title),
+            workspaceTitles:
+              resolvedRequestAction === 'editNote' ? undefined : workspaceDocs.map((d) => d.title),
             workspaceNotes: workspaceNotesPayload,
           }),
         });
@@ -1104,6 +1223,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     actionCosts: prev?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 },
                     maxInputChars: prev?.maxInputChars ?? 48_000,
                     maxImageBytes: prev?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
+                    noteContentChars: prev?.noteContentChars ?? DEFAULT_NOTE_CONTENT_CHARS,
                   }));
                 }
               } else if (res.status === 429) {
@@ -1124,7 +1244,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             errMessage = 'The server is still starting up. Wait a moment and retry.';
           }
           setMessages((prev) =>
-            prev.map((m) => (m.id === modelMsgId ? { ...m, error: errMessage } : m))
+            prev.map((m) =>
+              m.id === modelMsgId ? { ...m, error: errMessage, statusNotice: undefined } : m
+            )
           );
           return;
         }
@@ -1135,6 +1257,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               m.id === modelMsgId
                 ? {
                     ...m,
+                    statusNotice: undefined,
                     error:
                       'Assistant could not connect to the backend stream. Refresh the page and try again.',
                   }
@@ -1152,12 +1275,15 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         const decoder = new TextDecoder();
         let buffer = '';
         let receivedText = '';
+        let receivedEdits = false;
         let generatedTitle = '';
         let receivedError: string | null = null;
         let persistedChatId: string | null = null;
         let persistPromise: Promise<void> | null = null;
 
         const persistTurnOnce = () => {
+          // Never write to Firestore from editNote model output without explicit user accept
+          if (resolvedRequestAction === 'editNote') return;
           if (persistPromise || !receivedText.trim() || receivedError) return;
           const isNewChat = !activeChatId;
           const chatId = activeChatId || makeChatEntityId('chat');
@@ -1214,8 +1340,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
           try {
             const evt = JSON.parse(jsonStr) as {
-              type: 'delta' | 'title' | 'done' | 'error' | 'status' | 'usage';
+              type: 'delta' | 'edits' | 'title' | 'done' | 'error' | 'status' | 'usage';
               text?: string;
+              edits?: AiNoteEdit[];
+              dropped?: number;
+              refunded?: boolean;
               title?: string;
               message?: string;
               remaining?: number;
@@ -1230,6 +1359,31 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 prev.map((m) =>
                   m.id === modelMsgId
                     ? { ...m, text: m.text + evt.text, statusNotice: undefined }
+                    : m
+                )
+              );
+            } else if (evt.type === 'edits') {
+              receivedEdits = true;
+              const editsList = Array.isArray(evt.edits) ? evt.edits : [];
+              const droppedCount = typeof evt.dropped === 'number' ? evt.dropped : 0;
+              const proposalBatch: EditProposalBatchState = {
+                docId: proposalDocId,
+                docTitle: proposalDocTitle,
+                scope: editScope,
+                allowedRange: pinnedAllowedRange,
+                edits: editsList,
+                dropped: droppedCount,
+                message: typeof evt.message === 'string' ? evt.message : undefined,
+                refunded: Boolean(evt.refunded),
+                statuses: editsList.map(() => 'pending'),
+                cardErrors: {},
+                snapshotTaken: false,
+                superseded: false,
+              };
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === modelMsgId
+                    ? { ...m, editProposal: proposalBatch, statusNotice: undefined }
                     : m
                 )
               );
@@ -1289,8 +1443,12 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 remaining: evt.remaining!,
                 resetsAt: evt.resetsAt || prev?.resetsAt || '',
                 actionCosts: prev?.actionCosts ?? { chat: 1, deepReasoning: 3, vision: 5 },
+                additionalImageCost: prev?.additionalImageCost,
+                maxImagesPerRequest: prev?.maxImagesPerRequest,
                 maxInputChars: prev?.maxInputChars ?? 48_000,
                 maxImageBytes: prev?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
+                maxTotalImageBytes: prev?.maxTotalImageBytes,
+                noteContentChars: prev?.noteContentChars ?? DEFAULT_NOTE_CONTENT_CHARS,
               }));
               setUsageError(null);
               if (evt.remaining === 0) {
@@ -1328,7 +1486,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           processRawEventBlock(buffer.trim());
         }
 
-        if (!receivedText.trim() && !receivedError && !controller.signal.aborted) {
+        if (!receivedText.trim() && !receivedEdits && !receivedError && !controller.signal.aborted) {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === modelMsgId
@@ -1353,7 +1511,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         if ((err as Error)?.name === 'AbortError') {
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === modelMsgId && !m.text.trim() && !m.error
+              m.id === modelMsgId && !m.text.trim() && !m.editProposal && !m.error
                 ? { ...m, statusNotice: undefined, error: 'Generation stopped.' }
                 : m
             )
@@ -1388,6 +1546,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       folderNameMap,
       isStreaming,
       messages,
+      noteContentCharsLimit,
       pinnedSelection,
       rateLimitUntilMs,
       reasoning,
@@ -1533,6 +1692,193 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     await createDocument(title, activeDocument?.folderId || '', `${cleaned}\n`);
     recordResponseChange(msg.id, `Created "${title}"`);
   };
+
+  const updateEditProposal = useCallback(
+    (msgId: string, updater: (proposal: EditProposalBatchState) => EditProposalBatchState) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId && m.editProposal ? { ...m, editProposal: updater(m.editProposal) } : m
+        )
+      );
+    },
+    []
+  );
+
+  const handleAcceptSingleEdit = useCallback(
+    async (msgId: string, editIdx: number) => {
+      if (isApplyingEdits || !canModifyActiveNote || !activeDocument) return;
+      const msg = messages.find((m) => m.id === msgId);
+      const proposal = msg?.editProposal;
+      if (
+        !proposal ||
+        proposal.superseded ||
+        proposal.docId !== activeDocument.id ||
+        proposal.statuses[editIdx] !== 'pending'
+      ) {
+        return;
+      }
+
+      const edit = proposal.edits[editIdx];
+      if (!edit) return;
+
+      setIsApplyingEdits(true);
+      try {
+        if (!proposal.snapshotTaken) {
+          const snapRes = await onSnapshotBeforeAiEdit(proposal.docId);
+          updateEditProposal(msgId, (cur) => ({
+            ...cur,
+            snapshotTaken: true,
+            snapshotWarning: snapRes.ok ? cur.snapshotWarning : snapRes.warning,
+          }));
+        }
+
+        const applyRes = onApplyAiEdit(proposal.docId, edit, proposal.allowedRange);
+        if (applyRes.ok) {
+          updateEditProposal(msgId, (cur) => {
+            const nextStatuses = [...cur.statuses];
+            nextStatuses[editIdx] = 'accepted';
+            return {
+              ...cur,
+              statuses: nextStatuses,
+              allowedRange: applyRes.nextAllowedRange ?? cur.allowedRange,
+            };
+          });
+          showToast('Edit applied');
+        } else {
+          updateEditProposal(msgId, (cur) => {
+            const nextStatuses = [...cur.statuses];
+            nextStatuses[editIdx] = 'stale';
+            return {
+              ...cur,
+              statuses: nextStatuses,
+              cardErrors: { ...cur.cardErrors, [editIdx]: applyRes.message },
+            };
+          });
+        }
+      } finally {
+        setIsApplyingEdits(false);
+      }
+    },
+    [
+      activeDocument,
+      canModifyActiveNote,
+      isApplyingEdits,
+      messages,
+      onApplyAiEdit,
+      onSnapshotBeforeAiEdit,
+      showToast,
+      updateEditProposal,
+    ]
+  );
+
+  const handleRejectSingleEdit = useCallback(
+    (msgId: string, editIdx: number) => {
+      updateEditProposal(msgId, (cur) => {
+        if (cur.statuses[editIdx] !== 'pending') return cur;
+        const nextStatuses = [...cur.statuses];
+        nextStatuses[editIdx] = 'rejected';
+        return { ...cur, statuses: nextStatuses };
+      });
+    },
+    [updateEditProposal]
+  );
+
+  const handleAcceptAllEdits = useCallback(
+    async (msgId: string) => {
+      if (isApplyingEdits || !canModifyActiveNote || !activeDocument) return;
+      const msg = messages.find((m) => m.id === msgId);
+      const proposal = msg?.editProposal;
+      if (!proposal || proposal.superseded || proposal.docId !== activeDocument.id) {
+        return;
+      }
+
+      const pendingIndices: number[] = [];
+      for (let i = 0; i < proposal.edits.length; i += 1) {
+        if (proposal.statuses[i] === 'pending') pendingIndices.push(i);
+      }
+      if (pendingIndices.length === 0) return;
+
+      setIsApplyingEdits(true);
+      try {
+        if (!proposal.snapshotTaken) {
+          const snapRes = await onSnapshotBeforeAiEdit(proposal.docId);
+          updateEditProposal(msgId, (cur) => ({
+            ...cur,
+            snapshotTaken: true,
+            snapshotWarning: snapRes.ok ? cur.snapshotWarning : snapRes.warning,
+          }));
+        }
+
+        let runningAllowedRange = proposal.allowedRange;
+        let appliedCount = 0;
+        let staleCount = 0;
+
+        for (const idx of pendingIndices) {
+          const edit = proposal.edits[idx];
+          const applyRes = onApplyAiEdit(proposal.docId, edit, runningAllowedRange);
+          if (applyRes.ok) {
+            appliedCount += 1;
+            runningAllowedRange = applyRes.nextAllowedRange ?? runningAllowedRange;
+            const nextRangeSnapshot = runningAllowedRange;
+            updateEditProposal(msgId, (cur) => {
+              const nextStatuses = [...cur.statuses];
+              nextStatuses[idx] = 'accepted';
+              return {
+                ...cur,
+                statuses: nextStatuses,
+                allowedRange: nextRangeSnapshot,
+              };
+            });
+            // Yield a macrotask so React commits live editor content before re-checking the next edit
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          } else {
+            staleCount += 1;
+            updateEditProposal(msgId, (cur) => {
+              const nextStatuses = [...cur.statuses];
+              nextStatuses[idx] = 'stale';
+              return {
+                ...cur,
+                statuses: nextStatuses,
+                cardErrors: { ...cur.cardErrors, [idx]: applyRes.message },
+              };
+            });
+          }
+        }
+
+        if (appliedCount > 0 && staleCount > 0) {
+          showToast(
+            `Applied ${appliedCount} ${appliedCount === 1 ? 'edit' : 'edits'} · ${staleCount} couldn't apply`
+          );
+        } else if (appliedCount > 0) {
+          showToast(`Applied ${appliedCount} ${appliedCount === 1 ? 'edit' : 'edits'}`);
+        } else if (staleCount > 0) {
+          showToast("Note changed, edits couldn't be applied");
+        }
+      } finally {
+        setIsApplyingEdits(false);
+      }
+    },
+    [
+      activeDocument,
+      canModifyActiveNote,
+      isApplyingEdits,
+      messages,
+      onApplyAiEdit,
+      onSnapshotBeforeAiEdit,
+      showToast,
+      updateEditProposal,
+    ]
+  );
+
+  const handleRejectAllEdits = useCallback(
+    (msgId: string) => {
+      updateEditProposal(msgId, (cur) => ({
+        ...cur,
+        statuses: cur.statuses.map((s) => (s === 'pending' ? 'rejected' : s)),
+      }));
+    },
+    [updateEditProposal]
+  );
 
   const lastMessage = messages[messages.length - 1];
   const showFollowUps =
@@ -2065,7 +2411,15 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                         </div>
                       ) : null}
 
-                      {msg.actionLabel ? (
+                      {msg.requestAction === 'editNote' ? (
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1.5 text-[11px] font-medium opacity-75">
+                            <PenLine className="w-3 h-3 shrink-0" />
+                            <span>{msg.actionLabel || 'Propose edits'}</span>
+                          </div>
+                          <span className="whitespace-pre-wrap block">{msg.text}</span>
+                        </div>
+                      ) : msg.actionLabel ? (
                         <div className="flex items-center gap-1.5 font-medium">
                           {msg.requestAction === 'photoToNote' ? (
                             <Camera className="w-3.5 h-3.5 opacity-80 shrink-0" />
@@ -2097,7 +2451,18 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                   key={msg.id}
                   className="rounded-2xl bg-white sepia:bg-[#FAF5EB] dark:bg-[#1B1E26] border border-[#E5E5E2]/85 sepia:border-[#DFD5C1]/85 dark:border-[#262A35] p-3.5 space-y-2.5"
                 >
-                  {hasText ? (
+                  {msg.editProposal ? (
+                    <AiEditProposalCards
+                      proposal={msg.editProposal}
+                      activeDocId={activeDocument?.id}
+                      canModifyActiveNote={canModifyActiveNote}
+                      isApplying={isApplyingEdits}
+                      onAcceptEdit={(editIdx) => void handleAcceptSingleEdit(msg.id, editIdx)}
+                      onRejectEdit={(editIdx) => handleRejectSingleEdit(msg.id, editIdx)}
+                      onAcceptAll={() => void handleAcceptAllEdits(msg.id)}
+                      onRejectAll={() => handleRejectAllEdits(msg.id)}
+                    />
+                  ) : hasText ? (
                     <div
                       ref={(el) => {
                         messageBodyRefs.current[msg.id] = el;
@@ -2465,7 +2830,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                             <button
                               type="button"
                               disabled={isStreaming || isProcessingImages}
-                              onClick={() => openImagePicker(composerAction)}
+                              onClick={() =>
+                                openImagePicker(
+                                  composerAction === 'photoToNote' ? 'photoToNote' : 'chat'
+                                )
+                              }
                               aria-label="Add another photo"
                               title={`Add another photo (${attachedImages.length}/${maxImagesPerRequest})`}
                               className="w-14 h-14 rounded-lg border border-dashed border-[#D4D4D0] sepia:border-[#CFC1A7] dark:border-[#343946] hover:border-[var(--folio-accent)] text-[#737373] hover:text-[var(--folio-accent-fg)] flex flex-col items-center justify-center gap-0.5 shrink-0 transition-colors cursor-pointer"
@@ -2484,6 +2853,13 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                       )}
                     </div>
                   )}
+                </div>
+              )}
+
+              {isEditMode && editBlockedReason && (
+                <div className="px-3 py-1.5 border-b border-amber-500/25 bg-amber-500/[0.08] flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{editBlockedReason}</span>
                 </div>
               )}
 
@@ -2511,25 +2887,39 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                       e.preventDefault();
                       const canSendPhotoOnly =
                         composerAction === 'photoToNote' && attachedImages.length > 0;
-                      if (!isStreaming && !isProcessingImages && (promptInput.trim() || canSendPhotoOnly)) {
+                      const blockedByEditLimit = isEditMode && Boolean(editBlockedReason);
+                      if (
+                        !isStreaming &&
+                        !isProcessingImages &&
+                        !blockedByEditLimit &&
+                        (promptInput.trim() || canSendPhotoOnly)
+                      ) {
                         void sendPrompt(promptInput);
                       }
                     }
                   }}
                   placeholder={
-                    composerAction === 'photoToNote' && attachedImages.length > 0
-                      ? !isDesktop
-                        ? 'Optional note (or tap Send to transcribe photos)…'
-                        : 'Optional note (or press Enter to transcribe photos)…'
-                      : scope === 'selection' && pinnedSelection?.text.trim()
-                        ? 'Ask or edit the selected text…'
-                        : scope === 'workspace'
-                          ? `Ask across ${activeWorkspace?.name || 'workspace'}…`
+                    isEditMode
+                      ? editBlockedReason
+                        ? editBlockedReason
+                        : scope === 'selection' && pinnedSelection?.text.trim()
+                          ? 'Describe edits to propose for the selected text…'
                           : activeDocument
-                            ? `Ask about "${activeDocument.title}"…`
-                            : 'Ask Nabla Assistant…'
+                            ? `Describe edits to propose for "${activeDocument.title}"…`
+                            : 'Open a note to propose edits…'
+                      : composerAction === 'photoToNote' && attachedImages.length > 0
+                        ? !isDesktop
+                          ? 'Optional note (or tap Send to transcribe photos)…'
+                          : 'Optional note (or press Enter to transcribe photos)…'
+                        : scope === 'selection' && pinnedSelection?.text.trim()
+                          ? 'Ask or edit the selected text…'
+                          : scope === 'workspace'
+                            ? `Ask across ${activeWorkspace?.name || 'workspace'}…`
+                            : activeDocument
+                              ? `Ask about "${activeDocument.title}"…`
+                              : 'Ask Nabla Assistant…'
                   }
-                  aria-label="Prompt Nabla Assistant"
+                  aria-label={isEditMode ? 'Describe note edits to propose' : 'Prompt Nabla Assistant'}
                   className="w-full min-h-[44px] max-h-36 bg-transparent text-[13.5px] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#9A9A96] sepia:placeholder:text-[#8A7763] dark:placeholder:text-[#6B7280] resize-none focus:outline-none leading-[1.45]"
                 />
               </div>
@@ -2537,6 +2927,43 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               {/* Composer Bottom Controls Row */}
               <div className="px-2 pb-2 pt-1 flex items-center justify-between gap-1.5">
                 <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                  {/* Chat / Edit Mode Toggle */}
+                  <div
+                    role="group"
+                    aria-label="Assistant mode"
+                    className="flex items-center p-0.5 rounded-lg bg-black/[0.045] sepia:bg-[#E7DEC9] dark:bg-white/[0.06]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleEditMode(false)}
+                      title="Chat mode"
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        !isEditMode
+                          ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#282C38] text-[#111111] sepia:text-[#2C2218] dark:text-white shadow-2xs'
+                          : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white'
+                      }`}
+                    >
+                      Chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleEditMode(true)}
+                      title={
+                        isNoteTooLongForEdit
+                          ? 'Note too long for AI edits'
+                          : 'Edit mode — propose reviewable diff cards for this note'
+                      }
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1 ${
+                        isEditMode
+                          ? 'bg-white sepia:bg-[#FAF5EB] dark:bg-[#282C38] text-[var(--folio-accent-fg)] shadow-2xs'
+                          : 'text-[#666666] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] hover:text-[#111111] dark:hover:text-white'
+                      }`}
+                    >
+                      <PenLine className="w-3 h-3" />
+                      <span>Edit</span>
+                    </button>
+                  </div>
+
                   {/* Compact Scope Switcher */}
                   <div
                     role="group"
@@ -2547,7 +2974,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                       [
                         { id: 'note', label: 'Note' },
                         { id: 'selection', label: 'Sel', disabled: !pinnedSelection?.text.trim() },
-                        { id: 'workspace', label: 'All' },
+                        { id: 'workspace', label: 'All', disabled: isEditMode },
                       ] as Array<{ id: AiContextScope; label: string; disabled?: boolean }>
                     ).map((opt) => {
                       const isActive = scope === opt.id;
@@ -2561,7 +2988,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                               ? 'Active note context'
                               : opt.id === 'selection'
                                 ? 'Pinned selection context'
-                                : 'Entire workspace context'
+                                : isEditMode
+                                  ? 'AI edits only apply to the current note or selection'
+                                  : 'Entire workspace context'
                           }
                           onClick={() => setScope(opt.id)}
                           className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
@@ -2683,18 +3112,23 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                       disabled={
                         isProcessingImages ||
                         rateLimitRemainingSec > 0 ||
+                        (isEditMode && Boolean(editBlockedReason)) ||
                         (!promptInput.trim() &&
                           !(composerAction === 'photoToNote' && attachedImages.length > 0))
                       }
                       aria-label={
-                        composerAction === 'photoToNote' && attachedImages.length > 0
-                          ? 'Transcribe photo to note'
-                          : 'Send prompt'
+                        isEditMode
+                          ? 'Propose note edits'
+                          : composerAction === 'photoToNote' && attachedImages.length > 0
+                            ? 'Transcribe photo to note'
+                            : 'Send prompt'
                       }
                       title={
-                        composerAction === 'photoToNote' && attachedImages.length > 0
-                          ? 'Transcribe photo to note (Enter)'
-                          : 'Send (Enter)'
+                        isEditMode
+                          ? editBlockedReason || 'Propose edits (Enter)'
+                          : composerAction === 'photoToNote' && attachedImages.length > 0
+                            ? 'Transcribe photo to note (Enter)'
+                            : 'Send (Enter)'
                       }
                       className="w-9 h-9 rounded-full bg-[var(--folio-accent)] hover:bg-[var(--folio-accent-hover)] disabled:opacity-35 disabled:pointer-events-none text-white flex items-center justify-center shrink-0 active:scale-95 transition-all cursor-pointer"
                     >
