@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   computeInlineDiff,
+  NOTE_CHANGED_ERROR_MESSAGE,
   type AiNoteEdit,
   type TextRange,
 } from '../lib/aiEdits';
@@ -264,7 +265,7 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
                       : 'border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#2A2E3A] bg-[#FAFAFA] sepia:bg-[#F5EFE2]/70 dark:bg-[#161921]'
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <ActionBadge edit={edit} scope={proposal.scope} />
 
                 {status === 'accepted' && (
@@ -280,7 +281,7 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
                 )}
                 {status === 'stale' && (
                   <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                    {cardError || "Note changed, can't apply"}
+                    {cardError || NOTE_CHANGED_ERROR_MESSAGE}
                   </span>
                 )}
               </div>

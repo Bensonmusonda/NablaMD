@@ -17,7 +17,9 @@ import type { CreditReservation, ReserveCreditsResult } from './aiQuota.ts';
 import {
   applyEditToText,
   computeInlineDiff,
+  MULTIPLE_MATCHES_ERROR_MESSAGE,
   NOTE_CHANGED_ERROR_MESSAGE,
+  OUTSIDE_SELECTION_ERROR_MESSAGE,
   type AiNoteEdit,
 } from '../src/lib/aiEdits.ts';
 
@@ -550,7 +552,7 @@ test('applyEditToText enforces exact-once rule and reports note-changed when mis
     assert.equal(changed.message, NOTE_CHANGED_ERROR_MESSAGE);
   }
 
-  // Duplicate match -> fails cleanly
+  // Duplicate match -> fails cleanly with distinct multiple_matches message
   const dup = applyEditToText('Repeat me.\n\nRepeat me.', {
     type: 'replace_text',
     find: 'Repeat me.',
@@ -559,7 +561,20 @@ test('applyEditToText enforces exact-once rule and reports note-changed when mis
   assert.equal(dup.ok, false);
   if (!dup.ok) {
     assert.equal(dup.reason, 'multiple_matches');
-    assert.equal(dup.message, NOTE_CHANGED_ERROR_MESSAGE);
+    assert.equal(dup.message, MULTIPLE_MATCHES_ERROR_MESSAGE);
+    assert.equal(dup.message, 'That text appears more than once');
+  }
+
+  // Invalid range -> keeps NOTE_CHANGED_ERROR_MESSAGE
+  const badRange = applyEditToText(
+    note,
+    { type: 'replace_text', find: 'Unique target line.', replace: 'x' },
+    { start: 0, end: note.length + 50 }
+  );
+  assert.equal(badRange.ok, false);
+  if (!badRange.ok) {
+    assert.equal(badRange.reason, 'invalid_range');
+    assert.equal(badRange.message, NOTE_CHANGED_ERROR_MESSAGE);
   }
 });
 
@@ -583,7 +598,7 @@ test('applyEditToText enforces selection allowedRange and shifts nextAllowedRang
     end: selEnd + ('ALPHA_UPDATED'.length - 'alpha'.length),
   });
 
-  // Match only outside selection -> rejected with outside_selection
+  // Match only outside selection -> rejected with distinct outside_selection message
   const outside = applyEditToText(
     inside.content,
     { type: 'replace_text', find: 'Footer gamma.', replace: 'Footer hacked.' },
@@ -592,7 +607,31 @@ test('applyEditToText enforces selection allowedRange and shifts nextAllowedRang
   assert.equal(outside.ok, false);
   if (!outside.ok) {
     assert.equal(outside.reason, 'outside_selection');
-    assert.equal(outside.message, NOTE_CHANGED_ERROR_MESSAGE);
+    assert.equal(outside.message, OUTSIDE_SELECTION_ERROR_MESSAGE);
+    assert.equal(outside.message, 'Edit is outside your selection');
+  }
+
+  // insert_after / insert_before also emit distinct messages for multiple_matches & outside_selection
+  const dupInsert = applyEditToText('Line X\n\nLine X', {
+    type: 'insert_after',
+    anchor: 'Line X',
+    text: 'Added',
+  });
+  assert.equal(dupInsert.ok, false);
+  if (!dupInsert.ok) {
+    assert.equal(dupInsert.reason, 'multiple_matches');
+    assert.equal(dupInsert.message, MULTIPLE_MATCHES_ERROR_MESSAGE);
+  }
+
+  const outsideInsert = applyEditToText(
+    inside.content,
+    { type: 'insert_before', anchor: 'Footer gamma.', text: 'Added' },
+    inside.nextAllowedRange
+  );
+  assert.equal(outsideInsert.ok, false);
+  if (!outsideInsert.ok) {
+    assert.equal(outsideInsert.reason, 'outside_selection');
+    assert.equal(outsideInsert.message, OUTSIDE_SELECTION_ERROR_MESSAGE);
   }
 
   // Append in selection scope appends to end of selection, NOT end of note
@@ -732,4 +771,185 @@ test('computeInlineDiff highlights deletions and additions cleanly without RegEx
   assert.equal(reconstructedAfter, 'The fast $x^3$ fox');
   assert.ok(deleted.includes('quick'));
   assert.ok(inserted.includes('fast'));
+});
+
+// ============================================================================
+// 5. Heading placement rules & nested list subtrees
+// ============================================================================
+
+test('heading placement: system prompt defines explicit rules and all three section placements work', () => {
+  const sys = buildEditNoteSystemInstruction('note');
+  assert.ok(!sys.includes('prefer a heading or a full line'));
+  assert.match(sys, /A heading is a block by itself/i);
+  assert.match(sys, /END of a section/i);
+  assert.match(sys, /START of a section/i);
+
+  const note = [
+    '## Intro',
+    '',
+    'This study measures convergence speed across three solvers.',
+    '',
+    '## Results',
+    '',
+    'Solver B converged fastest.',
+  ].join('\n');
+
+  // 1. START of section: insert_after anchored on "## Intro" puts text between heading and paragraph
+  const startOfSection = applyEditToText(note, {
+    type: 'insert_after',
+    anchor: '## Intro',
+    text: '> [!note] Preliminary draft.',
+  });
+  assert.equal(startOfSection.ok, true);
+  if (!startOfSection.ok) return;
+  assert.equal(
+    startOfSection.content,
+    [
+      '## Intro',
+      '',
+      '> [!note] Preliminary draft.',
+      '',
+      'This study measures convergence speed across three solvers.',
+      '',
+      '## Results',
+      '',
+      'Solver B converged fastest.',
+    ].join('\n')
+  );
+
+  // 2. END of section via last block: insert_after anchored on the Intro paragraph
+  const endViaLastBlock = applyEditToText(note, {
+    type: 'insert_after',
+    anchor: 'This study measures convergence speed across three solvers.',
+    text: 'All trials ran on identical hardware.',
+  });
+  assert.equal(endViaLastBlock.ok, true);
+  if (!endViaLastBlock.ok) return;
+  assert.equal(
+    endViaLastBlock.content,
+    [
+      '## Intro',
+      '',
+      'This study measures convergence speed across three solvers.',
+      '',
+      'All trials ran on identical hardware.',
+      '',
+      '## Results',
+      '',
+      'Solver B converged fastest.',
+    ].join('\n')
+  );
+
+  // 3. END of section via next heading: insert_before anchored on "## Results"
+  const endViaNextHeading = applyEditToText(note, {
+    type: 'insert_before',
+    anchor: '## Results',
+    text: 'All trials ran on identical hardware.',
+  });
+  assert.equal(endViaNextHeading.ok, true);
+  if (!endViaNextHeading.ok) return;
+  assert.equal(endViaNextHeading.content, endViaLastBlock.content);
+});
+
+test('nested lists: insert sibling after parent keeps nested children under the original parent', () => {
+  const note = [
+    '- A',
+    '  - a1',
+    '  - a2',
+    '- B',
+  ].join('\n');
+
+  const res = applyEditToText(note, {
+    type: 'insert_after',
+    anchor: '- A',
+    text: '- A2',
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.equal(
+    res.content,
+    [
+      '- A',
+      '  - a1',
+      '  - a2',
+      '- A2',
+      '- B',
+    ].join('\n')
+  );
+
+  // insert_before on a list item with children still inserts right before the parent
+  const beforeRes = applyEditToText(note, {
+    type: 'insert_before',
+    anchor: '- A',
+    text: '- Zero',
+  });
+  assert.equal(beforeRes.ok, true);
+  if (!beforeRes.ok) return;
+  assert.equal(
+    beforeRes.content,
+    [
+      '- Zero',
+      '- A',
+      '  - a1',
+      '  - a2',
+      '- B',
+    ].join('\n')
+  );
+});
+
+test('nested lists: insert after a nested child places text right after that child', () => {
+  const note = [
+    '- A',
+    '  - a1',
+    '  - a2',
+    '- B',
+  ].join('\n');
+
+  const res = applyEditToText(note, {
+    type: 'insert_after',
+    anchor: '  - a1',
+    text: '  - a1b',
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.equal(
+    res.content,
+    [
+      '- A',
+      '  - a1',
+      '  - a1b',
+      '  - a2',
+      '- B',
+    ].join('\n')
+  );
+});
+
+test('nested lists: insert after ordered list item with sub-bullets keeps sub-bullets intact', () => {
+  const note = [
+    '1. First step',
+    '   - detail one',
+    '   - detail two',
+    '2. Second step',
+  ].join('\n');
+
+  const res = applyEditToText(note, {
+    type: 'insert_after',
+    anchor: '1. First step',
+    text: '2. Intermediate step',
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.equal(
+    res.content,
+    [
+      '1. First step',
+      '   - detail one',
+      '   - detail two',
+      '2. Intermediate step',
+      '2. Second step',
+    ].join('\n')
+  );
 });

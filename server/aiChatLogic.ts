@@ -466,9 +466,12 @@ export function buildEditNoteSystemInstruction(scope: 'note' | 'selection'): str
     '1. {"type":"replace_text","find":"<exact existing text>","replace":"<new text>","note":"<optional <= 120 chars>"}',
     '   - `find` must be exact text copied verbatim from the target and must appear EXACTLY ONCE. Used for rewrites and deletions (`replace`: ""). `find` must differ from `replace`.',
     '2. {"type":"insert_after","anchor":"<exact existing text>","text":"<markdown to insert>","note":"<optional <= 120 chars>"}',
-    '   - `anchor` must be exact existing text (prefer a heading or a full line, never a short common word) that appears EXACTLY ONCE; `text` is inserted after the block containing `anchor`.',
+    '   - `insert_after` puts text immediately after the single block containing the anchor. A heading is a block by itself, so anchoring on a heading puts the text between the heading and its content.',
+    '   - To add content at the END of a section, anchor on the section\'s last line or block, or use `insert_before` on the next heading.',
+    '   - To add content at the START of a section (right under its heading), anchor on the heading.',
+    '   - Anchors must be unique (appear EXACTLY ONCE); add more of the line if needed, and never use a short common word.',
     '3. {"type":"insert_before","anchor":"<exact existing text>","text":"<markdown to insert>","note":"<optional <= 120 chars>"}',
-    '   - Same as `insert_after`, inserted immediately before the block containing `anchor`.',
+    '   - Inserts immediately before the single block containing `anchor` (same unique-anchor rules as `insert_after`).',
     '4. {"type":"append","text":"<markdown to append>","note":"<optional <= 120 chars>"}',
     '   - Adds to the end of the note (or end of the selection in selection scope).',
     scopeRule,
@@ -732,7 +735,9 @@ export function parseAndValidateEditNoteOutput(
         continue;
       }
 
-      const bounds = findContainingBlockBounds(searchTarget, match.start, match.end);
+      const bounds = findContainingBlockBounds(searchTarget, match.start, match.end, {
+        includeNestedListChildren: item.type === 'insert_after',
+      });
       const insertPos = item.type === 'insert_after' ? bounds.end : bounds.start;
       const candidateTarget: AcceptedEditTarget = {
         type: item.type,

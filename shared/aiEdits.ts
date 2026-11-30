@@ -137,6 +137,21 @@ const LIST_ITEM_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+/;
 const BLOCKQUOTE_RE = /^ {0,3}>/;
 const CALLOUT_RE = /^ {0,3}>\s*\[!/;
 
+function measureIndent(raw: string): number {
+  let width = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === ' ') {
+      width += 1;
+    } else if (ch === '\t') {
+      width += 4;
+    } else {
+      break;
+    }
+  }
+  return width;
+}
+
 function isTableStart(lines: LineSpan[], idx: number): boolean {
   if (idx + 1 >= lines.length) return false;
   const header = lines[idx].raw;
@@ -330,6 +345,16 @@ export interface ContainingBlockBounds {
   endKind: MarkdownBlockKind;
 }
 
+export interface ContainingBlockOptions {
+  /**
+   * When true and the ending block is a `list-item`, extend `end` across all
+   * subsequent more-indented continuation and child lines (nested bullets,
+   * ordered sub-items, and indented continuations) so `insert_after` places
+   * new content after the whole list item subtree rather than splitting its children.
+   */
+  includeNestedListChildren?: boolean;
+}
+
 /**
  * Finds the start and end character offsets of the Markdown block(s) containing
  * `[matchStart, matchEnd)`. Keeps multi-line blocks (fenced code, `$$` math, tables,
@@ -338,7 +363,8 @@ export interface ContainingBlockBounds {
 export function findContainingBlockBounds(
   text: string,
   matchStart: number,
-  matchEnd: number
+  matchEnd: number,
+  options?: ContainingBlockOptions
 ): ContainingBlockBounds {
   const blocks = parseMarkdownBlockSpans(text);
   if (blocks.length === 0) {
@@ -370,9 +396,46 @@ export function findContainingBlockBounds(
     lastBlock = firstBlock;
   }
 
+  let resolvedEnd = lastBlock.end;
+
+  if (options?.includeNestedListChildren && lastBlock.kind === 'list-item') {
+    const lines = splitLinesWithOffsets(text);
+    const startLineIdx = lines.findIndex((l) => l.start === lastBlock.start);
+    let endLineIdx = lines.findIndex((l) => l.end === lastBlock.end);
+
+    if (startLineIdx !== -1 && endLineIdx !== -1) {
+      const baseIndent = measureIndent(lines[startLineIdx].raw);
+      let cursor = endLineIdx + 1;
+
+      while (cursor < lines.length) {
+        if (lines[cursor].raw.trim() === '') {
+          let lookahead = cursor + 1;
+          while (lookahead < lines.length && lines[lookahead].raw.trim() === '') {
+            lookahead += 1;
+          }
+          if (lookahead < lines.length && measureIndent(lines[lookahead].raw) > baseIndent) {
+            endLineIdx = lookahead;
+            cursor = lookahead + 1;
+            continue;
+          }
+          break;
+        }
+
+        if (measureIndent(lines[cursor].raw) > baseIndent) {
+          endLineIdx = cursor;
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+
+      resolvedEnd = lines[endLineIdx].end;
+    }
+  }
+
   return {
     start: firstBlock.start,
-    end: lastBlock.end,
+    end: resolvedEnd,
     startKind: firstBlock.kind,
     endKind: lastBlock.kind,
   };
@@ -424,6 +487,8 @@ export type ApplyEditResult =
     };
 
 export const NOTE_CHANGED_ERROR_MESSAGE = "Note changed, can't apply";
+export const MULTIPLE_MATCHES_ERROR_MESSAGE = 'That text appears more than once';
+export const OUTSIDE_SELECTION_ERROR_MESSAGE = 'Edit is outside your selection';
 
 /**
  * Pure function that re-verifies an AI edit against the current note content (and optional
@@ -499,11 +564,22 @@ export function applyEditToText(
     const match = findExactOnce(searchSlice, edit.find);
     if (!match.ok) {
       if (match.count === 0 && allowedRange !== undefined && content.includes(edit.find)) {
-        return { ok: false, reason: 'outside_selection', message: NOTE_CHANGED_ERROR_MESSAGE };
+        return {
+          ok: false,
+          reason: 'outside_selection',
+          message: OUTSIDE_SELECTION_ERROR_MESSAGE,
+        };
+      }
+      if (match.count === 2) {
+        return {
+          ok: false,
+          reason: 'multiple_matches',
+          message: MULTIPLE_MATCHES_ERROR_MESSAGE,
+        };
       }
       return {
         ok: false,
-        reason: match.count === 2 ? 'multiple_matches' : 'not_found',
+        reason: 'not_found',
         message: NOTE_CHANGED_ERROR_MESSAGE,
       };
     }
@@ -524,16 +600,29 @@ export function applyEditToText(
     const match = findExactOnce(searchSlice, edit.anchor);
     if (!match.ok) {
       if (match.count === 0 && allowedRange !== undefined && content.includes(edit.anchor)) {
-        return { ok: false, reason: 'outside_selection', message: NOTE_CHANGED_ERROR_MESSAGE };
+        return {
+          ok: false,
+          reason: 'outside_selection',
+          message: OUTSIDE_SELECTION_ERROR_MESSAGE,
+        };
+      }
+      if (match.count === 2) {
+        return {
+          ok: false,
+          reason: 'multiple_matches',
+          message: MULTIPLE_MATCHES_ERROR_MESSAGE,
+        };
       }
       return {
         ok: false,
-        reason: match.count === 2 ? 'multiple_matches' : 'not_found',
+        reason: 'not_found',
         message: NOTE_CHANGED_ERROR_MESSAGE,
       };
     }
 
-    const bounds = findContainingBlockBounds(searchSlice, match.start, match.end);
+    const bounds = findContainingBlockBounds(searchSlice, match.start, match.end, {
+      includeNestedListChildren: true,
+    });
     const inserted = edit.text.replace(/^\r?\n+|\r?\n+$/g, '');
     const insertedFirstLine = firstLineOf(inserted);
     const insertedLastLine = lastLineOf(inserted);
@@ -584,11 +673,22 @@ export function applyEditToText(
     const match = findExactOnce(searchSlice, edit.anchor);
     if (!match.ok) {
       if (match.count === 0 && allowedRange !== undefined && content.includes(edit.anchor)) {
-        return { ok: false, reason: 'outside_selection', message: NOTE_CHANGED_ERROR_MESSAGE };
+        return {
+          ok: false,
+          reason: 'outside_selection',
+          message: OUTSIDE_SELECTION_ERROR_MESSAGE,
+        };
+      }
+      if (match.count === 2) {
+        return {
+          ok: false,
+          reason: 'multiple_matches',
+          message: MULTIPLE_MATCHES_ERROR_MESSAGE,
+        };
       }
       return {
         ok: false,
-        reason: match.count === 2 ? 'multiple_matches' : 'not_found',
+        reason: 'not_found',
         message: NOTE_CHANGED_ERROR_MESSAGE,
       };
     }
