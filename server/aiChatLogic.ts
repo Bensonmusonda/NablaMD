@@ -1,7 +1,9 @@
 import { ThinkingLevel, Type, type Schema } from '@google/genai';
 import {
+  applyEditToText,
   findContainingBlockBounds,
   findExactOnce,
+  validateEditResult,
   type AiEditActionType,
   type AiNoteEdit,
 } from '../shared/aiEdits.ts';
@@ -477,6 +479,10 @@ export function buildEditNoteSystemInstruction(scope: 'note' | 'selection'): str
     scopeRule,
     `- Make the smallest edits that satisfy the request. At most ${limits.maxEdits} edits per response. Edits must not overlap each other.`,
     '- Preserve NablaMD Markdown and KaTeX conventions (`$...$` inline math, `$$...$$` display math, GFM tables, `- [ ]` tasks, `[[Wiki-Links]]`).',
+    '- Match the surrounding format: same list marker (-, *, +, 1.), same indentation and same spacing between blocks as the neighbouring lines.',
+    '- When asked to add an item "after" another item without saying sub-item or nested, add a sibling at the SAME indentation as the anchor line; add a child (indented two or four spaces, matching the note\'s style) only when asked for a sub-item.',
+    '- Ordered lists: use the next whole number ("3."), never decimals, letters or ranges such as "2.5."; Markdown renumbers automatically. No blank lines between list items.',
+    '- Only output valid CommonMark/GFM and NablaMD syntax: close every code fence and $$ block, keep tables well-formed, match the surrounding format, and never split an existing list or block.',
     '- Each optional `note` must be <= 120 characters.',
     '- If the user request is not an edit request (for example, a question) or cannot be satisfied safely, return {"edits": [], "message": "<one short sentence>"}.',
   ].join('\n');
@@ -622,6 +628,7 @@ export type ValidateEditNoteResult =
       ok: true;
       edits: AiNoteEdit[];
       dropped: number;
+      dropReasons: string[];
       message?: string;
     }
   | {
@@ -631,7 +638,9 @@ export type ValidateEditNoteResult =
 
 /**
  * Server-side validation of model `editNote` output BEFORE returning anything to the client.
- * Always enforces limits strictly from `AI_LIMITS_CONFIG.editNote` (never client-supplied).
+ * Always enforces limits strictly from `AI_LIMITS_CONFIG.editNote` (never client-supplied),
+ * and simulates the batch in order on a scratch copy of the target text to enforce structural
+ * invariants before returning edits to the client.
  */
 export function parseAndValidateEditNoteOutput(
   rawText: string,
@@ -658,15 +667,22 @@ export function parseAndValidateEditNoteOutput(
 
   const validEdits: AiNoteEdit[] = [];
   const acceptedTargets: AcceptedEditTarget[] = [];
+  const dropReasons: string[] = [];
   let dropped = 0;
+  let runningContent = searchTarget;
+
+  const recordDrop = (reason: string): void => {
+    dropped += 1;
+    dropReasons.push(reason);
+  };
 
   for (const rawItem of parsedCheck.value.edits) {
     if (validEdits.length >= limits.maxEdits) {
-      dropped += 1;
+      recordDrop(`exceeded maximum of ${limits.maxEdits} edits`);
       continue;
     }
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
-      dropped += 1;
+      recordDrop('invalid edit item');
       continue;
     }
 
@@ -686,13 +702,13 @@ export function parseAndValidateEditNoteOutput(
         item.replace.length > limits.maxReplaceChars ||
         item.find === item.replace
       ) {
-        dropped += 1;
+        recordDrop('invalid replace_text fields');
         continue;
       }
 
       const match = findExactOnce(searchTarget, item.find);
       if (!match.ok) {
-        dropped += 1;
+        recordDrop(match.count === 2 ? 'target text appears more than once' : 'target text not found');
         continue;
       }
 
@@ -702,17 +718,30 @@ export function parseAndValidateEditNoteOutput(
         matchEnd: match.end,
       };
       if (acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
-        dropped += 1;
+        recordDrop('overlaps another edit');
         continue;
       }
 
-      acceptedTargets.push(candidateTarget);
-      validEdits.push({
+      const candidateEdit: AiNoteEdit = {
         type: 'replace_text',
         find: item.find,
         replace: item.replace,
         ...(note ? { note } : {}),
-      });
+      };
+      const simApply = applyEditToText(runningContent, candidateEdit);
+      if (!simApply.ok) {
+        recordDrop(simApply.message);
+        continue;
+      }
+      const structural = validateEditResult(runningContent, candidateEdit, simApply);
+      if (!structural.ok) {
+        recordDrop(structural.reason);
+        continue;
+      }
+
+      runningContent = simApply.content;
+      acceptedTargets.push(candidateTarget);
+      validEdits.push(candidateEdit);
       continue;
     }
 
@@ -725,13 +754,13 @@ export function parseAndValidateEditNoteOutput(
         item.text.trim().length === 0 ||
         item.text.length > limits.maxInsertChars
       ) {
-        dropped += 1;
+        recordDrop(`invalid ${item.type} fields`);
         continue;
       }
 
       const match = findExactOnce(searchTarget, item.anchor);
       if (!match.ok) {
-        dropped += 1;
+        recordDrop(match.count === 2 ? 'anchor text appears more than once' : 'anchor text not found');
         continue;
       }
 
@@ -746,17 +775,30 @@ export function parseAndValidateEditNoteOutput(
         insertPos,
       };
       if (acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
-        dropped += 1;
+        recordDrop('overlaps another edit');
         continue;
       }
 
-      acceptedTargets.push(candidateTarget);
-      validEdits.push({
+      const candidateEdit: AiNoteEdit = {
         type: item.type,
         anchor: item.anchor,
         text: item.text,
         ...(note ? { note } : {}),
-      });
+      };
+      const simApply = applyEditToText(runningContent, candidateEdit);
+      if (!simApply.ok) {
+        recordDrop(simApply.message);
+        continue;
+      }
+      const structural = validateEditResult(runningContent, candidateEdit, simApply);
+      if (!structural.ok) {
+        recordDrop(structural.reason);
+        continue;
+      }
+
+      runningContent = simApply.content;
+      acceptedTargets.push(candidateTarget);
+      validEdits.push(candidateEdit);
       continue;
     }
 
@@ -766,7 +808,7 @@ export function parseAndValidateEditNoteOutput(
         item.text.trim().length === 0 ||
         item.text.length > limits.maxInsertChars
       ) {
-        dropped += 1;
+        recordDrop('invalid append fields');
         continue;
       }
 
@@ -775,27 +817,41 @@ export function parseAndValidateEditNoteOutput(
         insertPos: searchTarget.length,
       };
       if (acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
-        dropped += 1;
+        recordDrop('overlaps another edit');
         continue;
       }
 
-      acceptedTargets.push(candidateTarget);
-      validEdits.push({
+      const candidateEdit: AiNoteEdit = {
         type: 'append',
         text: item.text,
         ...(note ? { note } : {}),
-      });
+      };
+      const simApply = applyEditToText(runningContent, candidateEdit);
+      if (!simApply.ok) {
+        recordDrop(simApply.message);
+        continue;
+      }
+      const structural = validateEditResult(runningContent, candidateEdit, simApply);
+      if (!structural.ok) {
+        recordDrop(structural.reason);
+        continue;
+      }
+
+      runningContent = simApply.content;
+      acceptedTargets.push(candidateTarget);
+      validEdits.push(candidateEdit);
       continue;
     }
 
     // Any unknown or missing action type is dropped
-    dropped += 1;
+    recordDrop('unsupported edit action');
   }
 
   return {
     ok: true,
     edits: validEdits,
     dropped,
+    dropReasons,
     ...(message ? { message } : {}),
   };
 }

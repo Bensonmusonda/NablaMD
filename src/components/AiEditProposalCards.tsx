@@ -25,6 +25,7 @@ export interface EditProposalBatchState {
   allowedRange?: TextRange;
   edits: AiNoteEdit[];
   dropped: number;
+  dropReasons?: string[];
   message?: string;
   refunded?: boolean;
   statuses: EditCardStatus[];
@@ -148,9 +149,18 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
   const acceptedCount = proposal.statuses.filter((s) => s === 'accepted').length;
   const rejectedCount = proposal.statuses.filter((s) => s === 'rejected').length;
 
+  const uniqueDropReasons = Array.from(
+    new Set(
+      (proposal.dropReasons ?? [])
+        .map((r) => r.trim())
+        .filter((r) => r.length > 0)
+    )
+  );
   const droppedNotice =
     proposal.dropped > 0
-      ? `${proposal.dropped} ${proposal.dropped === 1 ? 'edit' : 'edits'} couldn't be applied`
+      ? uniqueDropReasons.length > 0
+        ? `${proposal.dropped} ${proposal.dropped === 1 ? 'edit' : 'edits'} skipped: ${uniqueDropReasons.join('; ')}`
+        : `${proposal.dropped} ${proposal.dropped === 1 ? 'edit' : 'edits'} couldn't be applied`
       : null;
 
   if (proposal.edits.length === 0) {
@@ -229,13 +239,6 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
         <p className="text-xs text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] leading-relaxed">
           {proposal.message}
         </p>
-      )}
-
-      {droppedNotice && (
-        <div className="flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-400">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>{droppedNotice}</span>
-        </div>
       )}
 
       {proposal.snapshotWarning && (
@@ -355,6 +358,13 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
           );
         })}
       </div>
+
+      {droppedNotice && (
+        <div className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-400">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>{droppedNotice}</span>
+        </div>
+      )}
     </div>
   );
 };

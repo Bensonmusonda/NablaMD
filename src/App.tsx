@@ -62,6 +62,7 @@ import { useVisualViewportKeyboard } from './hooks/useVisualViewportKeyboard';
 import {
   applyEditToText,
   NOTE_CHANGED_ERROR_MESSAGE,
+  validateEditResult,
   type AiNoteEdit,
   type TextRange,
 } from './lib/aiEdits';
@@ -266,6 +267,11 @@ function FolioWorkspaceShell() {
       const result = applyEditToText(currentDoc.content, edit, allowedRange);
       if (!result.ok) {
         return { ok: false, message: result.message };
+      }
+
+      const structural = validateEditResult(currentDoc.content, edit, result, allowedRange);
+      if (!structural.ok) {
+        return { ok: false, message: structural.reason };
       }
 
       const applied =

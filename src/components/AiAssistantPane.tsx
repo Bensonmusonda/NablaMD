@@ -1344,6 +1344,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               text?: string;
               edits?: AiNoteEdit[];
               dropped?: number;
+              dropReasons?: string[];
               refunded?: boolean;
               title?: string;
               message?: string;
@@ -1366,6 +1367,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               receivedEdits = true;
               const editsList = Array.isArray(evt.edits) ? evt.edits : [];
               const droppedCount = typeof evt.dropped === 'number' ? evt.dropped : 0;
+              const dropReasons = Array.isArray(evt.dropReasons)
+                ? evt.dropReasons.filter(
+                    (r): r is string => typeof r === 'string' && r.trim().length > 0
+                  )
+                : [];
               const proposalBatch: EditProposalBatchState = {
                 docId: proposalDocId,
                 docTitle: proposalDocTitle,
@@ -1373,6 +1379,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 allowedRange: pinnedAllowedRange,
                 edits: editsList,
                 dropped: droppedCount,
+                ...(dropReasons.length > 0 ? { dropReasons } : {}),
                 message: typeof evt.message === 'string' ? evt.message : undefined,
                 refunded: Boolean(evt.refunded),
                 statuses: editsList.map(() => 'pending'),

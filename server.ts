@@ -1652,6 +1652,9 @@ async function startServer() {
               type: 'edits',
               edits: validation.edits,
               dropped: validation.dropped,
+              ...(validation.dropReasons.length > 0
+                ? { dropReasons: validation.dropReasons }
+                : {}),
               ...(validation.message ? { message: validation.message } : {}),
               refunded,
             });

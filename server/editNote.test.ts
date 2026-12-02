@@ -20,6 +20,8 @@ import {
   MULTIPLE_MATCHES_ERROR_MESSAGE,
   NOTE_CHANGED_ERROR_MESSAGE,
   OUTSIDE_SELECTION_ERROR_MESSAGE,
+  parseMarkdownBlockSpans,
+  validateEditResult,
   type AiNoteEdit,
 } from '../src/lib/aiEdits.ts';
 
@@ -953,3 +955,735 @@ test('nested lists: insert after ordered list item with sub-bullets keeps sub-bu
     ].join('\n')
   );
 });
+
+// ============================================================================
+// Stage 5 A1 Follow-up 2: Separators, Prompt Rules & Structural Validation
+// ============================================================================
+
+const METHODS_EXAMPLES_RESULTS_FIXTURE = [
+  '## Methods',
+  '',
+  '- Finite automata',
+  '- Pushdown automata',
+  '- Turing machines',
+  '',
+  '1. Define the alphabet',
+  '2. Specify the transition function',
+  '3. Verify halting behavior',
+  '',
+  '## Examples',
+  '',
+  'Regular expressions match simple patterns like `a*b*`.',
+  '',
+  '## Results',
+  '',
+  'All models classify languages cleanly.',
+].join('\n');
+
+const RICH_MARKDOWN_FIXTURE = [
+  '---',
+  'status: draft',
+  'tags: [math, cs]',
+  '---',
+  '',
+  '# Study Notes',
+  '',
+  'Intro paragraph with $x^2 + y^2 = z^2$ and [[Automata]].',
+  '',
+  '```ts',
+  'const answer = 42;',
+  'console.log(answer);',
+  '```',
+  '',
+  '$$',
+  '\\int_0^1 x^2 \\, dx = \\frac{1}{3}',
+  '$$',
+  '',
+  '| Model | Memory |',
+  '| --- | --- |',
+  '| DFA | Finite |',
+  '| PDA | Stack |',
+  '',
+  '> [!note] Reminder',
+  '> Review closure properties before the exam.',
+  '',
+  '- [ ] Finish homework',
+  '- [x] Read chapter 2',
+].join('\n');
+
+function assertUntouchedOutsideSplice(
+  before: string,
+  after: string,
+  spliceStart: number,
+  spliceEnd: number,
+  replacement: string
+): void {
+  assert.equal(
+    after.slice(0, spliceStart),
+    before.slice(0, spliceStart),
+    'bytes before spliceStart must be byte-for-byte identical'
+  );
+  const afterEnd = spliceStart + replacement.length;
+  assert.equal(
+    after.slice(afterEnd),
+    before.slice(spliceEnd),
+    'bytes after spliceEnd must be byte-for-byte identical'
+  );
+}
+
+test('Part 2 prompt rules: buildEditNoteSystemInstruction includes formatting and syntax guardrails', () => {
+  const notePrompt = buildEditNoteSystemInstruction('note');
+  assert.ok(notePrompt.includes('Match the surrounding format'));
+  assert.ok(notePrompt.includes('same indentation'));
+  assert.ok(notePrompt.includes('without saying sub-item or nested'));
+  assert.ok(notePrompt.includes('never decimals, letters or ranges such as "2.5."'));
+  assert.ok(notePrompt.includes('No blank lines between list items'));
+  assert.ok(
+    notePrompt.includes(
+      'Only output valid CommonMark/GFM and NablaMD syntax: close every code fence and $$ block, keep tables well-formed, match the surrounding format, and never split an existing list or block.'
+    )
+  );
+});
+
+test('Part 3 server simulation: drops structurally invalid edits with dropReasons and refunds when all drop', async () => {
+  const note = METHODS_EXAMPLES_RESULTS_FIXTURE;
+
+  // Mixed batch: 1 valid edit + 3 structurally invalid edits
+  const mixedPayload = JSON.stringify({
+    edits: [
+      {
+        type: 'insert_after',
+        anchor: '- Turing machines',
+        text: '- Linear bounded automata',
+      },
+      {
+        type: 'insert_after',
+        anchor: '2. Specify the transition function',
+        text: '2.5. Check determinism',
+      },
+      {
+        type: 'append',
+        text: '```python\nprint("unclosed")',
+      },
+      {
+        type: 'insert_after',
+        anchor: '## Results',
+        text: '##MissingSpaceHeading',
+      },
+    ],
+    message: 'Updated methods.',
+  });
+
+  const validated = parseAndValidateEditNoteOutput(mixedPayload, {
+    scope: 'note',
+    noteContent: note,
+  });
+  assert.equal(validated.ok, true);
+  if (!validated.ok) return;
+
+  assert.equal(validated.edits.length, 1);
+  assert.equal(validated.dropped, 3);
+  assert.equal(validated.dropReasons.length, 3);
+  assert.ok(validated.dropReasons.some((r) => /whole numbers|list marker/i.test(r)));
+  assert.ok(validated.dropReasons.some((r) => /unclosed code fence/i.test(r)));
+  assert.ok(validated.dropReasons.some((r) => /space after #/i.test(r)));
+
+  // All edits fail structural validation -> lifecycle returns 0 edits and refunds credits
+  let refundedCount = 0;
+  const reservation = makeReservation(1);
+  const allBadPayload = JSON.stringify({
+    edits: [
+      {
+        type: 'append',
+        text: '$$\nx + y',
+      },
+    ],
+  });
+  const lifecycle = await executeEditNoteLifecycle({
+    uid: 'user-1',
+    body: makeEditRequestBody({
+      note: { id: 'doc-theory', title: 'Theory', content: note },
+    }),
+    reserveCredits: async (): Promise<ReserveCreditsResult> => ({ ok: true, reservation }),
+    refundCredits: async () => {
+      refundedCount += 1;
+    },
+    runModelJson: async (): Promise<EditNoteModelOutcome> => ({
+      rawText: allBadPayload,
+      timedOut: false,
+      lastErr: null,
+    }),
+    isClientClosed: () => false,
+  });
+
+  assert.equal(lifecycle.stage, 'completed');
+  if (lifecycle.stage !== 'completed') return;
+  assert.equal(lifecycle.validation?.ok, true);
+  if (lifecycle.validation?.ok) {
+    assert.equal(lifecycle.validation.edits.length, 0);
+    assert.equal(lifecycle.validation.dropped, 1);
+    assert.equal(lifecycle.validation.dropReasons.length, 1);
+    assert.match(lifecycle.validation.dropReasons[0], /unclosed math block/i);
+  }
+  assert.equal(lifecycle.refunded, true);
+  assert.equal(refundedCount, 1);
+});
+
+test('Part 3 catalog: good and bad snippets across all 4 edit types preserve untouched bytes and enforce invariants', () => {
+  const goodSnippets: Array<{ name: string; text: string }> = [
+    { name: 'paragraph', text: 'A short explanatory paragraph with inline $O(n)$ cost.' },
+    { name: 'bullet', text: '- Context-sensitive grammar' },
+    { name: 'numbered item', text: '4. Document edge cases' },
+    { name: 'heading with space', text: '### Notes' },
+    { name: 'closed backtick fence', text: '```ts\nconst ok = true;\n```' },
+    { name: 'closed tilde fence', text: '~~~\necho ok\n~~~' },
+    { name: 'closed display math', text: '$$\nE = mc^2\n$$' },
+    {
+      name: 'valid table',
+      text: '| Col A | Col B |\n| --- | --- |\n| 1 | 2 |',
+    },
+    { name: 'valid callout', text: '> [!tip] Tip\n> Keep definitions concise.' },
+    { name: 'task item', text: '- [ ] Verify counterexample' },
+    { name: 'wiki-link', text: 'See [[Chomsky Hierarchy]] for details.' },
+  ];
+
+  const badSnippets: Array<{ name: string; text: string; reasonPattern: RegExp }> = [
+    { name: 'decimal marker', text: '2.5. Half step', reasonPattern: /list marker|whole numbers/i },
+    { name: 'range marker', text: '2-3. Combined step', reasonPattern: /list marker|whole numbers/i },
+    { name: 'tight ordered marker', text: '3.MissingSpace', reasonPattern: /space/i },
+    { name: 'heading without space', text: '##NoSpace', reasonPattern: /space after #/i },
+    { name: 'unclosed backtick fence', text: '```js\nconst x = 1;', reasonPattern: /unclosed code fence/i },
+    { name: 'unclosed tilde fence', text: '~~~bash\nls -la', reasonPattern: /unclosed code fence/i },
+    { name: 'unclosed $$ block', text: '$$\na + b = c', reasonPattern: /unclosed math block/i },
+    { name: 'unbalanced inline $', text: 'Energy is $mc^2 here.', reasonPattern: /inline math/i },
+    { name: 'unbalanced backtick', text: 'Use `grep here.', reasonPattern: /backtick/i },
+    { name: 'unbalanced brackets', text: 'Check [reference here.', reasonPattern: /brackets/i },
+    { name: 'unbalanced parens', text: 'Check (example here.', reasonPattern: /parentheses/i },
+    { name: 'broken wiki-link', text: 'See [[Broken Link] for more.', reasonPattern: /wiki-link/i },
+    {
+      name: 'table missing separator',
+      text: '| Col A | Col B |\n| 1 | 2 |',
+      reasonPattern: /separator|table/i,
+    },
+    {
+      name: 'table mismatched columns',
+      text: '| Col A | Col B |\n| --- | --- |\n| 1 | 2 | 3 |',
+      reasonPattern: /column/i,
+    },
+    { name: 'invalid callout', text: '> [!]', reasonPattern: /callout/i },
+    { name: 'callout missing quote', text: '[!warning] Care', reasonPattern: /callout/i },
+  ];
+
+  // Test across insert_after, insert_before, append, and replace_text on METHODS_EXAMPLES_RESULTS_FIXTURE
+  for (const snippet of goodSnippets) {
+    const edits: AiNoteEdit[] = [
+      {
+        type: 'insert_after',
+        anchor: 'Regular expressions match simple patterns like `a*b*`.',
+        text: snippet.text,
+      },
+      {
+        type: 'insert_before',
+        anchor: '## Results',
+        text: snippet.text,
+      },
+      {
+        type: 'append',
+        text: snippet.text,
+      },
+      {
+        type: 'replace_text',
+        find: 'All models classify languages cleanly.',
+        replace: snippet.text,
+      },
+    ];
+
+    for (const edit of edits) {
+      const applied = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, edit);
+      assert.equal(applied.ok, true, `expected apply ok for ${snippet.name} (${edit.type})`);
+      if (!applied.ok) continue;
+      assertUntouchedOutsideSplice(
+        METHODS_EXAMPLES_RESULTS_FIXTURE,
+        applied.content,
+        applied.spliceStart,
+        applied.spliceEnd,
+        applied.replacement
+      );
+      const valid = validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, edit, applied);
+      assert.equal(
+        valid.ok,
+        true,
+        `expected validate ok for ${snippet.name} (${edit.type}), got: ${valid.ok ? '' : valid.reason}`
+      );
+    }
+  }
+
+  for (const snippet of badSnippets) {
+    const edits: AiNoteEdit[] = [
+      {
+        type: 'insert_after',
+        anchor: 'Regular expressions match simple patterns like `a*b*`.',
+        text: snippet.text,
+      },
+      {
+        type: 'insert_before',
+        anchor: '## Results',
+        text: snippet.text,
+      },
+      {
+        type: 'append',
+        text: snippet.text,
+      },
+      {
+        type: 'replace_text',
+        find: 'All models classify languages cleanly.',
+        replace: snippet.text,
+      },
+    ];
+
+    for (const edit of edits) {
+      const applied = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, edit);
+      assert.equal(applied.ok, true, `apply should compute splice for ${snippet.name} (${edit.type})`);
+      if (!applied.ok) continue;
+      const valid = validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, edit, applied);
+      assert.equal(valid.ok, false, `expected rejection for ${snippet.name} (${edit.type})`);
+      if (!valid.ok) {
+        assert.match(
+          valid.reason,
+          snippet.reasonPattern,
+          `unexpected reason for ${snippet.name} (${edit.type}): ${valid.reason}`
+        );
+      }
+    }
+  }
+});
+
+test('Part 3 invariants: protected regions, list splitting, table row edits, and selection scope', () => {
+  // 1. Refuse modifying YAML frontmatter
+  const fmEdit: AiNoteEdit = {
+    type: 'replace_text',
+    find: 'status: draft',
+    replace: 'status: final',
+  };
+  const fmApply = applyEditToText(RICH_MARKDOWN_FIXTURE, fmEdit);
+  assert.equal(fmApply.ok, true);
+  if (fmApply.ok) {
+    const fmCheck = validateEditResult(RICH_MARKDOWN_FIXTURE, fmEdit, fmApply);
+    assert.equal(fmCheck.ok, false);
+    if (!fmCheck.ok) assert.match(fmCheck.reason, /frontmatter/i);
+  }
+
+  // 2. Refuse inserting inside a fenced code block when anchor is not the whole block
+  const innerFenceEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: 'const answer = 42;',
+    text: 'const next = 43;',
+  };
+  const innerFenceApply = applyEditToText(RICH_MARKDOWN_FIXTURE, innerFenceEdit);
+  assert.equal(innerFenceApply.ok, true);
+  if (innerFenceApply.ok) {
+    const check = validateEditResult(RICH_MARKDOWN_FIXTURE, innerFenceEdit, innerFenceApply);
+    assert.equal(check.ok, false);
+    if (!check.ok) assert.match(check.reason, /code block/i);
+  }
+
+  // 3. Allow inserting after a fenced code block when anchor is the whole block
+  const wholeFence = '```ts\nconst answer = 42;\nconsole.log(answer);\n```';
+  const wholeFenceEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: wholeFence,
+    text: 'This snippet prints the answer.',
+  };
+  const wholeFenceApply = applyEditToText(RICH_MARKDOWN_FIXTURE, wholeFenceEdit);
+  assert.equal(wholeFenceApply.ok, true);
+  if (wholeFenceApply.ok) {
+    assertUntouchedOutsideSplice(
+      RICH_MARKDOWN_FIXTURE,
+      wholeFenceApply.content,
+      wholeFenceApply.spliceStart,
+      wholeFenceApply.spliceEnd,
+      wholeFenceApply.replacement
+    );
+    const check = validateEditResult(RICH_MARKDOWN_FIXTURE, wholeFenceEdit, wholeFenceApply);
+    assert.equal(check.ok, true);
+  }
+
+  // 4. Refuse inserting inside a $$ math block when anchor is not the whole block
+  const innerMathEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '\\int_0^1 x^2 \\, dx = \\frac{1}{3}',
+    text: 'More math.',
+  };
+  const innerMathApply = applyEditToText(RICH_MARKDOWN_FIXTURE, innerMathEdit);
+  assert.equal(innerMathApply.ok, true);
+  if (innerMathApply.ok) {
+    const check = validateEditResult(RICH_MARKDOWN_FIXTURE, innerMathEdit, innerMathApply);
+    assert.equal(check.ok, false);
+    if (!check.ok) assert.match(check.reason, /math block/i);
+  }
+
+  // 5. Refuse splitting a list with a paragraph or mismatched list kind
+  const splitListEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- Finite automata',
+    text: 'Random prose splitting the list.',
+  };
+  const splitApply = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, splitListEdit);
+  assert.equal(splitApply.ok, true);
+  if (splitApply.ok) {
+    const check = validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, splitListEdit, splitApply);
+    assert.equal(check.ok, false);
+    if (!check.ok) assert.match(check.reason, /split/i);
+  }
+
+  // 6. Table row replacement: valid 2-col row passes, 3-col row fails
+  const goodRowEdit: AiNoteEdit = {
+    type: 'replace_text',
+    find: '| PDA | Stack |',
+    replace: '| PDA | Stack |\n| TM | Tape |',
+  };
+  const goodRowApply = applyEditToText(RICH_MARKDOWN_FIXTURE, goodRowEdit);
+  assert.equal(goodRowApply.ok, true);
+  if (goodRowApply.ok) {
+    const check = validateEditResult(RICH_MARKDOWN_FIXTURE, goodRowEdit, goodRowApply);
+    assert.equal(check.ok, true);
+  }
+
+  const badRowEdit: AiNoteEdit = {
+    type: 'replace_text',
+    find: '| PDA | Stack |',
+    replace: '| PDA | Stack | Extra |',
+  };
+  const badRowApply = applyEditToText(RICH_MARKDOWN_FIXTURE, badRowEdit);
+  assert.equal(badRowApply.ok, true);
+  if (badRowApply.ok) {
+    const check = validateEditResult(RICH_MARKDOWN_FIXTURE, badRowEdit, badRowApply);
+    assert.equal(check.ok, false);
+    if (!check.ok) assert.match(check.reason, /column/i);
+  }
+
+  // 7. Selection scope: validateEditResult runs block checks on allowedRange cleanly
+  const selStart = RICH_MARKDOWN_FIXTURE.indexOf('> [!note] Reminder');
+  const selEnd = RICH_MARKDOWN_FIXTURE.indexOf('- [x] Read chapter 2') + '- [x] Read chapter 2'.length;
+  const selRange = { start: selStart, end: selEnd };
+  const selEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- [x] Read chapter 2',
+    text: '- [ ] Practice proofs',
+  };
+  const selApply = applyEditToText(RICH_MARKDOWN_FIXTURE, selEdit, selRange);
+  assert.equal(selApply.ok, true);
+  if (selApply.ok) {
+    const check = validateEditResult(RICH_MARKDOWN_FIXTURE, selEdit, selApply, selRange);
+    assert.equal(check.ok, true);
+  }
+
+  // Also ensure parseMarkdownBlockSpans export works on RICH_MARKDOWN_FIXTURE
+  const spans = parseMarkdownBlockSpans(RICH_MARKDOWN_FIXTURE);
+  assert.equal(spans[0].kind, 'frontmatter');
+  assert.ok(spans.some((s) => s.kind === 'fence'));
+  assert.ok(spans.some((s) => s.kind === 'math-block'));
+  assert.ok(spans.some((s) => s.kind === 'table'));
+});
+
+// --- 8 Named Regression Tests ---
+
+test('regression 1: bullet list is never glued to a following ordered list', () => {
+  const note = '- Turing machines\n\n1. Define the alphabet\n2. Specify transitions';
+  const edit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- Turing machines',
+    text: '  - Linear bounded automata',
+  };
+  const res = applyEditToText(note, edit);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.equal(
+    res.content,
+    '- Turing machines\n  - Linear bounded automata\n\n1. Define the alphabet\n2. Specify transitions'
+  );
+  assertUntouchedOutsideSplice(note, res.content, res.spliceStart, res.spliceEnd, res.replacement);
+  assert.equal(validateEditResult(note, edit, res).ok, true);
+
+  // Even if the original had only a single newline before an ordered list, inserting a bullet
+  // ensures a blank line between the bullet list and the ordered list.
+  const tightNote = '- Turing machines\n1. Define the alphabet';
+  const tightRes = applyEditToText(tightNote, edit);
+  assert.equal(tightRes.ok, true);
+  if (!tightRes.ok) return;
+  assert.equal(
+    tightRes.content,
+    '- Turing machines\n  - Linear bounded automata\n\n1. Define the alphabet'
+  );
+  assertUntouchedOutsideSplice(
+    tightNote,
+    tightRes.content,
+    tightRes.spliceStart,
+    tightRes.spliceEnd,
+    tightRes.replacement
+  );
+
+  // Reverse direction: ordered list followed by a bullet list via insert_before
+  const reverseNote = '1. Define the alphabet\n\n- Turing machines';
+  const reverseEdit: AiNoteEdit = {
+    type: 'insert_before',
+    anchor: '- Turing machines',
+    text: '- Finite automata',
+  };
+  const reverseRes = applyEditToText(reverseNote, reverseEdit);
+  assert.equal(reverseRes.ok, true);
+  if (!reverseRes.ok) return;
+  assert.equal(
+    reverseRes.content,
+    '1. Define the alphabet\n\n- Finite automata\n- Turing machines'
+  );
+  assertUntouchedOutsideSplice(
+    reverseNote,
+    reverseRes.content,
+    reverseRes.spliceStart,
+    reverseRes.spliceEnd,
+    reverseRes.replacement
+  );
+});
+
+test('regression 2: decimal list marker "2.5." is rejected by structural validation', () => {
+  const edit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '2. Specify the transition function',
+    text: '2.5. Validate transitions',
+  };
+  const applied = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, edit);
+  assert.equal(applied.ok, true);
+  if (!applied.ok) return;
+
+  const check = validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, edit, applied);
+  assert.equal(check.ok, false);
+  if (!check.ok) {
+    assert.match(check.reason, /whole numbers|list marker/i);
+  }
+});
+
+test('regression 3: heading anchor placement respects section start vs end', () => {
+  // Start of section: insert_after heading
+  const startEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '## Examples',
+    text: 'Key examples follow below.',
+  };
+  const startRes = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, startEdit);
+  assert.equal(startRes.ok, true);
+  if (!startRes.ok) return;
+  assert.ok(
+    startRes.content.includes(
+      '## Examples\n\nKey examples follow below.\n\nRegular expressions match simple patterns like `a*b*`.'
+    )
+  );
+  assertUntouchedOutsideSplice(
+    METHODS_EXAMPLES_RESULTS_FIXTURE,
+    startRes.content,
+    startRes.spliceStart,
+    startRes.spliceEnd,
+    startRes.replacement
+  );
+  assert.equal(validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, startEdit, startRes).ok, true);
+
+  // End of section: insert_before next heading
+  const beforeNextEdit: AiNoteEdit = {
+    type: 'insert_before',
+    anchor: '## Results',
+    text: 'Context-free grammars match balanced parentheses.',
+  };
+  const beforeNextRes = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, beforeNextEdit);
+  assert.equal(beforeNextRes.ok, true);
+  if (!beforeNextRes.ok) return;
+  assert.ok(
+    beforeNextRes.content.includes(
+      'Regular expressions match simple patterns like `a*b*`.\n\nContext-free grammars match balanced parentheses.\n\n## Results'
+    )
+  );
+  assertUntouchedOutsideSplice(
+    METHODS_EXAMPLES_RESULTS_FIXTURE,
+    beforeNextRes.content,
+    beforeNextRes.spliceStart,
+    beforeNextRes.spliceEnd,
+    beforeNextRes.replacement
+  );
+  assert.equal(
+    validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, beforeNextEdit, beforeNextRes).ok,
+    true
+  );
+});
+
+test('regression 4: nested list placement keeps children with original parent and bytes untouched', () => {
+  const note = ['- Parent A', '  - Child a1', '  - Child a2', '- Parent B'].join('\n');
+  const edit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- Parent A',
+    text: '- Parent A2',
+  };
+  const res = applyEditToText(note, edit);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(
+    res.content,
+    ['- Parent A', '  - Child a1', '  - Child a2', '- Parent A2', '- Parent B'].join('\n')
+  );
+  assertUntouchedOutsideSplice(note, res.content, res.spliceStart, res.spliceEnd, res.replacement);
+  assert.equal(validateEditResult(note, edit, res).ok, true);
+});
+
+test('regression 5: sibling bullet after last bullet item before an ordered list keeps blank line', () => {
+  const edit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- Turing machines',
+    text: '- Linear bounded automata',
+  };
+  const res = applyEditToText(METHODS_EXAMPLES_RESULTS_FIXTURE, edit);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.ok(
+    res.content.includes(
+      '- Pushdown automata\n- Turing machines\n- Linear bounded automata\n\n1. Define the alphabet'
+    )
+  );
+  assertUntouchedOutsideSplice(
+    METHODS_EXAMPLES_RESULTS_FIXTURE,
+    res.content,
+    res.spliceStart,
+    res.spliceEnd,
+    res.replacement
+  );
+  assert.equal(validateEditResult(METHODS_EXAMPLES_RESULTS_FIXTURE, edit, res).ok, true);
+});
+
+test('regression 6: step inserted after a numbered item with sub-bullets stays in ordered list', () => {
+  const note = [
+    '1. Define the alphabet',
+    '   - Input symbols',
+    '   - Tape symbols',
+    '2. Specify the transition function',
+  ].join('\n');
+
+  const edit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '1. Define the alphabet',
+    text: '2. Choose the start state',
+  };
+  const res = applyEditToText(note, edit);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.equal(
+    res.content,
+    [
+      '1. Define the alphabet',
+      '   - Input symbols',
+      '   - Tape symbols',
+      '2. Choose the start state',
+      '2. Specify the transition function',
+    ].join('\n')
+  );
+  assertUntouchedOutsideSplice(note, res.content, res.spliceStart, res.spliceEnd, res.replacement);
+  assert.equal(validateEditResult(note, edit, res).ok, true);
+});
+
+test('regression 7: list followed directly by a heading with a single newline gets a blank line', () => {
+  const note = ['- Item one', '- Item two', '## Next Section', '', 'Body text.'].join('\n');
+  const edit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- Item two',
+    text: '- Item three',
+  };
+  const res = applyEditToText(note, edit);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.equal(
+    res.content,
+    ['- Item one', '- Item two', '- Item three', '', '## Next Section', '', 'Body text.'].join(
+      '\n'
+    )
+  );
+  assertUntouchedOutsideSplice(note, res.content, res.spliceStart, res.spliceEnd, res.replacement);
+  assert.equal(validateEditResult(note, edit, res).ok, true);
+});
+
+test('regression 8: CRLF note uses \\r\\n separators and keeps untouched text byte-identical', () => {
+  const crlfNote = [
+    '## Methods',
+    '',
+    '- Finite automata',
+    '- Turing machines',
+    '',
+    '1. Define the alphabet',
+    '',
+    '## Results',
+    '',
+    'Summary line.',
+  ].join('\r\n');
+
+  const afterEdit: AiNoteEdit = {
+    type: 'insert_after',
+    anchor: '- Turing machines',
+    text: '- Linear bounded automata',
+  };
+  const afterRes = applyEditToText(crlfNote, afterEdit);
+  assert.equal(afterRes.ok, true);
+  if (!afterRes.ok) return;
+  assert.ok(
+    afterRes.content.includes(
+      '- Turing machines\r\n- Linear bounded automata\r\n\r\n1. Define the alphabet'
+    )
+  );
+  assert.ok(!/(?<!\r)\n/.test(afterRes.content), 'no bare LF introduced in CRLF note');
+  assertUntouchedOutsideSplice(
+    crlfNote,
+    afterRes.content,
+    afterRes.spliceStart,
+    afterRes.spliceEnd,
+    afterRes.replacement
+  );
+  assert.equal(validateEditResult(crlfNote, afterEdit, afterRes).ok, true);
+
+  const beforeEdit: AiNoteEdit = {
+    type: 'insert_before',
+    anchor: '## Results',
+    text: 'Closing remark.',
+  };
+  const beforeRes = applyEditToText(crlfNote, beforeEdit);
+  assert.equal(beforeRes.ok, true);
+  if (!beforeRes.ok) return;
+  assert.ok(
+    beforeRes.content.includes('1. Define the alphabet\r\n\r\nClosing remark.\r\n\r\n## Results')
+  );
+  assert.ok(!/(?<!\r)\n/.test(beforeRes.content), 'no bare LF introduced in CRLF note');
+  assertUntouchedOutsideSplice(
+    crlfNote,
+    beforeRes.content,
+    beforeRes.spliceStart,
+    beforeRes.spliceEnd,
+    beforeRes.replacement
+  );
+  assert.equal(validateEditResult(crlfNote, beforeEdit, beforeRes).ok, true);
+
+  const appendEdit: AiNoteEdit = {
+    type: 'append',
+    text: 'Final note.',
+  };
+  const appendRes = applyEditToText(crlfNote, appendEdit);
+  assert.equal(appendRes.ok, true);
+  if (!appendRes.ok) return;
+  assert.ok(appendRes.content.endsWith('Summary line.\r\n\r\nFinal note.'));
+  assert.ok(!/(?<!\r)\n/.test(appendRes.content), 'no bare LF introduced in CRLF note');
+  assertUntouchedOutsideSplice(
+    crlfNote,
+    appendRes.content,
+    appendRes.spliceStart,
+    appendRes.spliceEnd,
+    appendRes.replacement
+  );
+  assert.equal(validateEditResult(crlfNote, appendEdit, appendRes).ok, true);
+});
+

@@ -7,6 +7,8 @@ import {
   MULTIPLE_MATCHES_ERROR_MESSAGE,
   NOTE_CHANGED_ERROR_MESSAGE,
   OUTSIDE_SELECTION_ERROR_MESSAGE,
+  parseMarkdownBlockSpans,
+  validateEditResult,
   type AiEditActionType,
   type AiEditProposalPayload,
   type AiNoteEdit,
@@ -19,8 +21,10 @@ import {
   type InsertAfterEdit,
   type InsertBeforeEdit,
   type MarkdownBlockKind,
+  type ParsedBlockSpan,
   type ReplaceTextEdit,
   type TextRange,
+  type ValidateEditResultOutcome,
 } from '../../shared/aiEdits';
 
 export {
@@ -31,6 +35,8 @@ export {
   MULTIPLE_MATCHES_ERROR_MESSAGE,
   NOTE_CHANGED_ERROR_MESSAGE,
   OUTSIDE_SELECTION_ERROR_MESSAGE,
+  parseMarkdownBlockSpans,
+  validateEditResult,
   type AiEditActionType,
   type AiEditProposalPayload,
   type AiNoteEdit,
@@ -43,8 +49,10 @@ export {
   type InsertAfterEdit,
   type InsertBeforeEdit,
   type MarkdownBlockKind,
+  type ParsedBlockSpan,
   type ReplaceTextEdit,
   type TextRange,
+  type ValidateEditResultOutcome,
 };
 
 /**
