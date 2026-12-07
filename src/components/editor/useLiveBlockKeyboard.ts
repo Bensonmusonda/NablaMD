@@ -32,6 +32,39 @@ type SelectionWithModify = Selection & {
   modify?: (alter: string, direction: string, granularity: string) => void;
 };
 
+export type DashShortcutAction = 'properties' | 'hr' | null;
+
+export interface DashShortcutInput {
+  blocks: MarkdownBlock[];
+  block: MarkdownBlock;
+  curText: string;
+  editorMode: EditorMode;
+}
+
+/**
+ * Decides what pressing Enter on a "---" / "***" / "___" line should do.
+ * At line 0 in live mode, parseMarkdownBlocks already classifies a lone "---"
+ * as an 'hr' block as soon as it is typed, so both 'paragraph' and 'hr' must
+ * trigger 'properties' when the note does not already start with frontmatter.
+ */
+export function getDashShortcutAction({
+  blocks,
+  block,
+  curText,
+  editorMode,
+}: DashShortcutInput): DashShortcutAction {
+  if (editorMode !== 'live') return null;
+  if (block.type !== 'paragraph' && block.type !== 'hr') return null;
+  const trimmed = curText.trim();
+  if (!/^(?:---|\*\*\*|___)$/.test(trimmed)) return null;
+
+  const hasLeadingFrontmatter = blocks[0]?.type === 'frontmatter';
+  if (trimmed === '---' && block.startLine === 0) {
+    return hasLeadingFrontmatter ? null : 'properties';
+  }
+  return 'hr';
+}
+
 function isAtomicBlock(block: MarkdownBlock | undefined): boolean {
   if (!block) return false;
   return (
@@ -223,16 +256,12 @@ export function useLiveBlockInteraction({
       const isCallout =
         block.type === 'plugin-block' && block.pluginMatch?.plugin.templateType === 'callout';
 
-      // Horizontal rule shortcut on Enter
-      if (
-        e.key === 'Enter' &&
-        !e.shiftKey &&
-        block.type === 'paragraph' &&
-        /^(?:---|\*\*\*|___)$/.test(curText.trim())
-      ) {
-        e.preventDefault();
-        const lines = docContent.split('\n');
-        if (block.startLine === 0 && curText.trim() === '---') {
+      // Horizontal rule / start-of-note properties shortcut on Enter
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const dashAction = getDashShortcutAction({ blocks, block, curText, editorMode });
+        if (dashAction === 'properties') {
+          e.preventDefault();
+          const lines = docContent.split('\n');
           if (lines.length <= 1) {
             lines.splice(0, 1, '---', '---', '');
           } else {
@@ -241,12 +270,22 @@ export function useLiveBlockInteraction({
           onChangeContent(docId, lines.join('\n'));
           setFocusedLine(null);
           setFocusedRawOffset(null);
+          requestAnimationFrame(() => {
+            const addBtn = blocksContainerRef.current?.querySelector<HTMLButtonElement>(
+              '[data-properties-add-btn="true"]'
+            );
+            addBtn?.focus({ preventScroll: true });
+          });
           return;
         }
-        lines.splice(block.startLine, 1, '---', '');
-        onChangeContent(docId, lines.join('\n'));
-        focusBlockAt(block.startLine + 1, 0);
-        return;
+        if (dashAction === 'hr') {
+          e.preventDefault();
+          const lines = docContent.split('\n');
+          lines.splice(block.startLine, 1, '---', '');
+          onChangeContent(docId, lines.join('\n'));
+          focusBlockAt(block.startLine + 1, 0);
+          return;
+        }
       }
 
       // Fenced code / display math shortcut on Enter
@@ -554,6 +593,7 @@ export function useLiveBlockInteraction({
       blocksContainerRef,
       docContent,
       docId,
+      editorMode,
       focusBlockAt,
       lineElementsRef,
       onChangeContent,

@@ -17,6 +17,7 @@
     "test:headers": "npx tsx --test server/securityHeaders.test.ts",
     "test:shares": "npx tsx --test server/shares.test.ts",
     "test:xss": "npx tsx --test src/components/SharedMarkdownRenderer.test.tsx src/lib/safeUrl.test.ts",
+    "test:tags": "npx tsx --test shared/tags.test.ts",
     "test:rules": "firebase emulators:exec --only firestore \"npx tsx --test firestore.rules.test.ts\""
   },
   "dependencies": {

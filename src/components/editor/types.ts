@@ -53,6 +53,8 @@ export interface LiveMarkdownEditorProps {
   onChangeContent: (docId: string, content: string) => void;
   onRenameTitle: (docId: string, title: string) => void;
   onWikiLinkClick: (target: string) => void;
+  availableTags?: string[];
+  onTagClick?: (tag: string) => void;
   onShowToast?: (msg: string) => void;
   onAskAiSelection?: (snapshot: EditorSelectionSnapshot) => void;
 }
@@ -150,6 +152,7 @@ export interface RichInlineLineProps {
     showEditablePrefix: boolean
   ) => void;
   onWikiLinkClick: (target: string) => void;
+  onTagClick?: (tag: string) => void;
   registerElement: (line: number, el: HTMLDivElement | null) => void;
 }
 
@@ -207,6 +210,8 @@ export interface BlockRendererContext {
   ) => void;
   hrLongPress: LongPressHandlers<MarkdownBlock>;
   onWikiLinkClick: (target: string) => void;
+  availableTags?: string[];
+  onTagClick?: (tag: string) => void;
   onShowToast?: (msg: string) => void;
   registerElement: (line: number, el: HTMLDivElement | null) => void;
 }

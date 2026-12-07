@@ -7,6 +7,8 @@ import {
   SHARED_IMAGE_PLACEHOLDER,
   SharedMarkdownRenderer,
 } from './SharedMarkdownRenderer.tsx';
+import { InlineMarkdownRenderer } from './InlineMarkdownRenderer.tsx';
+import { PropertiesBlock } from './PropertiesBlock.tsx';
 
 function renderShared(markdown: string): string {
   return renderToStaticMarkup(React.createElement(SharedMarkdownRenderer, { content: markdown }));
@@ -161,5 +163,99 @@ test('SharedMarkdownRenderer: consecutive blockquote lines render inside a singl
   assert.ok(html.includes('Line one') && html.includes('Line two') && html.includes('Line four'));
   assert.ok(html.includes('Separate quote'));
 });
+
+test('XSS & Tags: #<img src=x onerror=alert(1)> and #"><script> stay escaped plain text with zero tags or elements', () => {
+  const md = [
+    '#<img src=x onerror=alert(1)>',
+    '',
+    'Text with #"><script>alert(1)</script> inside.',
+  ].join('\n');
+
+  const sharedHtml = renderShared(md);
+  assert.equal(/<img\b/i.test(sharedHtml), false, `Must not emit <img>: ${sharedHtml}`);
+  assert.equal(/<script\b/i.test(sharedHtml), false, `Must not emit <script>: ${sharedHtml}`);
+  assert.equal(/<[^>]*\bonerror\s*=/i.test(sharedHtml), false, `Must not emit onerror=: ${sharedHtml}`);
+  assert.equal(/data-tag=/i.test(sharedHtml), false, `Hostile payload must not render as a tag chip: ${sharedHtml}`);
+  assert.ok(sharedHtml.includes('#&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(sharedHtml.includes('#&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  const inlineHtml = renderToStaticMarkup(
+    React.createElement(InlineMarkdownRenderer, {
+      text: '#<img src=x onerror=alert(1)> and #"><script>alert(1)</script>',
+      inlinePlugins: [],
+    })
+  );
+  assert.equal(/<img\b/i.test(inlineHtml), false, `Inline renderer must not emit <img>: ${inlineHtml}`);
+  assert.equal(/<script\b/i.test(inlineHtml), false, `Inline renderer must not emit <script>: ${inlineHtml}`);
+  assert.equal(/<[^>]*\bonerror\s*=/i.test(inlineHtml), false, `Inline renderer must not emit onerror=: ${inlineHtml}`);
+  assert.equal(/data-tag=/i.test(inlineHtml), false, `Inline renderer must not treat hostile payload as tag: ${inlineHtml}`);
+});
+
+test('Tags in SharedMarkdownRenderer: valid inline tag renders as plain text span (no link) and respects exclusions', () => {
+  const md = [
+    'Review #LinearAlgebra and #math/calc before exam.',
+    '',
+    'Excluded: \\#escaped, `#fff`, https://example.com/#frag, [[Note#sec]], <!-- #hidden -->, #123.',
+  ].join('\n');
+
+  const html = renderShared(md);
+  assert.equal(/<a\b/i.test(html), false, `Shared renderer must never emit <a> for tags: ${html}`);
+  assert.ok(
+    html.includes('data-tag="linearalgebra"') && html.includes('>#LinearAlgebra</span>'),
+    `Expected plain-text styled span showing text as typed (#LinearAlgebra): ${html}`
+  );
+  assert.ok(
+    html.includes('data-tag="math/calc"') && html.includes('>#math/calc</span>'),
+    `Expected plain-text styled span showing text as typed (#math/calc): ${html}`
+  );
+  assert.equal(html.includes('data-tag="escaped"'), false);
+  assert.equal(html.includes('data-tag="fff"'), false);
+  assert.equal(html.includes('data-tag="frag"'), false);
+  assert.equal(html.includes('data-tag="sec"'), false);
+  assert.equal(html.includes('data-tag="hidden"'), false);
+  assert.equal(html.includes('data-tag="123"'), false);
+});
+
+test('XSS & Tags: hostile tags value in frontmatter stays escaped in SharedMarkdownRenderer and PropertiesBlock', () => {
+  const fmLines = [
+    'tags:',
+    '  - "<img src=x onerror=alert(1)>"',
+    '  - "\"><script>alert(1)</script>"',
+  ];
+  const md = ['---', ...fmLines, '---', '', 'Body text.'].join('\n');
+
+  // 1) SharedMarkdownRenderer
+  const sharedHtml = renderShared(md);
+  assert.equal(/<img\b/i.test(sharedHtml), false, `Shared frontmatter must not emit <img>: ${sharedHtml}`);
+  assert.equal(/<script\b/i.test(sharedHtml), false, `Shared frontmatter must not emit <script>: ${sharedHtml}`);
+  assert.equal(/<[^>]*\bonerror\s*=/i.test(sharedHtml), false, `Shared frontmatter must not emit onerror=: ${sharedHtml}`);
+  assert.ok(sharedHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(sharedHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  // 2) PropertiesBlock in both live and read modes
+  for (const isLiveMode of [true, false]) {
+    const propsHtml = renderToStaticMarkup(
+      React.createElement(PropertiesBlock, {
+        docId: 'doc-xss-test',
+        frontmatterLines: fmLines,
+        isLiveMode,
+        onChangeFrontmatter: () => {},
+        onRemoveFrontmatter: () => {},
+        onWikiLinkClick: () => {},
+      })
+    );
+    const propsWithoutAttrValues = propsHtml.replace(/"[^"]*"/g, '""');
+    assert.equal(/<img\b/i.test(propsHtml), false, `PropertiesBlock (isLiveMode=${isLiveMode}) must not emit <img>`);
+    assert.equal(/<script\b/i.test(propsHtml), false, `PropertiesBlock (isLiveMode=${isLiveMode}) must not emit <script>`);
+    assert.equal(
+      /<[^>]*\bonerror\s*=/i.test(propsWithoutAttrValues),
+      false,
+      `PropertiesBlock (isLiveMode=${isLiveMode}) must not emit an onerror event attribute`
+    );
+    assert.ok(propsHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(propsHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  }
+});
+
 
 

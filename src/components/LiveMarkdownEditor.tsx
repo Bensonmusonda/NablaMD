@@ -64,6 +64,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       onChangeContent,
       onRenameTitle,
       onWikiLinkClick,
+      availableTags,
+      onTagClick,
       onShowToast,
       onAskAiSelection,
     },
@@ -1112,6 +1114,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       openBlockContextMenu,
       hrLongPress,
       onWikiLinkClick,
+      availableTags,
+      onTagClick,
       onShowToast,
       registerElement,
     };

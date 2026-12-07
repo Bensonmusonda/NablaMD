@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { findNextInlineTagInLine, INLINE_TAG_CLASS } from '../../shared/tags';
 import {
   CompiledPlugin,
   formatMathText,
@@ -13,13 +14,16 @@ interface InlineRendererProps {
   text: string;
   inlinePlugins: CompiledPlugin[];
   onWikiLinkClick?: (target: string) => void;
+  onTagClick?: (tag: string) => void;
   highlightUnclear?: boolean;
+  /** Internal: preceding character when recursing inside bold/italic so leading #tags respect boundary rules. */
+  prevCharHint?: string;
 }
 
 interface MatchCandidate {
   index: number;
   length: number;
-  kind: 'plugin' | 'code' | 'image' | 'link' | 'bold' | 'italic' | 'strike' | 'unclear';
+  kind: 'plugin' | 'code' | 'image' | 'link' | 'bold' | 'italic' | 'strike' | 'unclear' | 'tag';
   plugin?: SyntaxPlugin;
   groups: string[];
   fullMatch: string;
@@ -208,7 +212,9 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
   text,
   inlinePlugins,
   onWikiLinkClick,
+  onTagClick: _onTagClick,
   highlightUnclear = false,
+  prevCharHint,
 }) => {
   if (!text) return null;
 
@@ -325,6 +331,18 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
       }
     }
 
+    const prevChar = cursor > 0 ? text[cursor - 1] : prevCharHint;
+    const tagMatch = findNextInlineTagInLine(remaining, prevChar);
+    if (tagMatch) {
+      consider({
+        index: tagMatch.start,
+        length: tagMatch.raw.length,
+        kind: 'tag',
+        groups: [tagMatch.tag],
+        fullMatch: tagMatch.raw,
+      });
+    }
+
     if (!best) {
       nodes.push(remaining);
       break;
@@ -396,7 +414,9 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
             text={chosen.groups[0]}
             inlinePlugins={inlinePlugins}
             onWikiLinkClick={onWikiLinkClick}
+            onTagClick={_onTagClick}
             highlightUnclear={highlightUnclear}
+            prevCharHint={chosen.fullMatch[0]}
           />
         </strong>
       );
@@ -413,7 +433,9 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
             text={chosen.groups[0]}
             inlinePlugins={inlinePlugins}
             onWikiLinkClick={onWikiLinkClick}
+            onTagClick={_onTagClick}
             highlightUnclear={highlightUnclear}
+            prevCharHint={chosen.fullMatch[0]}
           />
         </em>
       );
@@ -438,6 +460,19 @@ export const InlineMarkdownRenderer: React.FC<InlineRendererProps> = ({
         >
           {chosen.fullMatch}
         </mark>
+      );
+    } else if (chosen.kind === 'tag') {
+      nodes.push(
+        <span
+          key={key}
+          data-md="tag"
+          data-tag={chosen.groups[0]}
+          data-raw={chosen.fullMatch}
+          data-prefix-len="0"
+          className={INLINE_TAG_CLASS}
+        >
+          {chosen.fullMatch}
+        </span>
       );
     }
 

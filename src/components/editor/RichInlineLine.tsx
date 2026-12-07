@@ -41,6 +41,7 @@ export const RichInlineLine: React.FC<RichInlineLineProps> = ({
   const lastShowPrefixRef = useRef<boolean>(false);
   const lastPrefixLenRef = useRef<number>(0);
   const lastTokenCountRef = useRef<number>(0);
+  const lastTagSignatureRef = useRef<string>('');
   const lastPluginSignatureRef = useRef<string>('');
 
   const pluginSig = inlinePlugins.map((p) => p.plugin.id + p.plugin.pattern).join('|');
@@ -70,6 +71,10 @@ export const RichInlineLine: React.FC<RichInlineLineProps> = ({
       lastShowPrefixRef.current = prefixLen > 0;
       lastPrefixLenRef.current = prefixLen;
       lastTokenCountRef.current = tokens.filter((t) => t.kind !== 'text').length;
+      lastTagSignatureRef.current = tokens
+        .filter((t) => t.kind === 'tag')
+        .map((t) => t.raw)
+        .join('\0');
       lastPluginSignatureRef.current = pluginSig;
 
       if (restoreOffset !== undefined && restoreOffset !== null) {
@@ -282,12 +287,26 @@ export const RichInlineLine: React.FC<RichInlineLineProps> = ({
     const inlineText = curPrefixLen > 0 ? nextText.slice(curPrefixLen) : nextText;
     const nextTokens = tokenizeInlineMarkdown(inlineText, inlinePlugins);
     const nextTokenCount = nextTokens.filter((t) => t.kind !== 'text').length;
+    const nextTagSignature = nextTokens
+      .filter((t) => t.kind === 'tag')
+      .map((t) => t.raw)
+      .join('\0');
 
     // If a new inline token was just completed in plain text (e.g. **bold** or ==mark==):
     // - If the caret is strictly inside the token (e.g. typing inside auto-closed **|** or $|$),
     //   keep that token expanded so the user can keep typing naturally inside it.
+    // - If a #tag token was created, extended, or shortened, keep the caret inside that tag span
+    //   when positioned inside or at its trailing edge so typing #physics flows seamlessly.
     // - Otherwise (caret at/past the closing delimiter), collapse it cleanly right away!
-    if (!isComposingRef.current && nextTokenCount > lastTokenCountRef.current) {
+    if (!isComposingRef.current && nextTagSignature !== lastTagSignatureRef.current) {
+      const inlineOff = Math.max(0, mdOffset - curPrefixLen);
+      const inclusiveIdx = findTokenIndexAtMarkdownOffset(nextTokens, inlineOff, true, false);
+      const activeIdx =
+        inclusiveIdx !== null && nextTokens[inclusiveIdx]?.kind === 'tag'
+          ? inclusiveIdx
+          : findTokenIndexAtMarkdownOffset(nextTokens, inlineOff, true, true);
+      renderDom(nextText, activeIdx, mdOffset, curPrefixLen);
+    } else if (!isComposingRef.current && nextTokenCount > lastTokenCountRef.current) {
       const inlineOff = Math.max(0, mdOffset - curPrefixLen);
       const insideIdx = findTokenIndexAtMarkdownOffset(nextTokens, inlineOff, true, true);
       renderDom(nextText, insideIdx, mdOffset, curPrefixLen);
@@ -297,6 +316,7 @@ export const RichInlineLine: React.FC<RichInlineLineProps> = ({
     } else {
       lastAppliedContentRef.current = nextText;
       lastTokenCountRef.current = nextTokenCount;
+      lastTagSignatureRef.current = nextTagSignature;
     }
 
     const rawOffset = lastShowPrefixRef.current ? mdOffset : blockPrefixLen + mdOffset;

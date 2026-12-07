@@ -1,10 +1,14 @@
-export type PropertyType = 'text' | 'number' | 'checkbox' | 'date' | 'list' | 'link';
+export type PropertyType = 'text' | 'number' | 'checkbox' | 'date' | 'list' | 'tags' | 'link';
 
 export interface FrontmatterProperty {
   id: string;
   key: string;
   type: PropertyType;
   value: string | boolean | string[];
+}
+
+export function isTagsPropertyKey(key: string): boolean {
+  return key.trim().toLowerCase() === 'tags';
 }
 
 const PROPERTY_TYPE_STORAGE_KEY = 'folio_prop_types_v1';
@@ -18,6 +22,7 @@ export const PROPERTY_TYPE_OPTIONS: Array<{
   { type: 'checkbox', label: 'Checkbox' },
   { type: 'date', label: 'Date' },
   { type: 'list', label: 'List' },
+  { type: 'tags', label: 'Tags' },
   { type: 'link', label: 'Link' },
 ];
 
@@ -34,7 +39,7 @@ function readTypeMap(): Record<string, PropertyType> {
 
 export function savePropertyTypeHint(docId: string, key: string, type: PropertyType) {
   const normKey = key.trim().toLowerCase();
-  if (!normKey) return;
+  if (!normKey || isTagsPropertyKey(normKey) || type === 'tags') return;
   try {
     const map = readTypeMap();
     map[`${docId}:${normKey}`] = type;
@@ -46,9 +51,10 @@ export function savePropertyTypeHint(docId: string, key: string, type: PropertyT
 
 export function getPropertyTypeHint(docId: string, key: string): PropertyType | null {
   const normKey = key.trim().toLowerCase();
-  if (!normKey) return null;
+  if (!normKey || isTagsPropertyKey(normKey)) return null;
   const map = readTypeMap();
   const hint = map[`${docId}:${normKey}`];
+  if (hint === 'tags') return null;
   return PROPERTY_TYPE_OPTIONS.some((o) => o.type === hint) ? hint : null;
 }
 
@@ -76,6 +82,10 @@ export function inferPropertyType(
   wasQuoted = false,
   docId?: string
 ): PropertyType {
+  // The 'tags' key (case-insensitive) is always type 'tags', derived strictly
+  // from the key name so behavior is consistent across devices without hints.
+  if (isTagsPropertyKey(key)) return 'tags';
+
   if (Array.isArray(rawValue)) return 'list';
   if (typeof rawValue === 'boolean') return 'checkbox';
 
@@ -93,7 +103,7 @@ export function inferPropertyType(
   if (/^\[\[[^\]]+\]\]$/.test(trimmed) || /^https?:\/\/\S+$/i.test(trimmed)) return 'link';
 
   const lk = key.trim().toLowerCase();
-  if (lk === 'tags' || lk === 'aliases' || lk === 'categories') return 'list';
+  if (lk === 'aliases' || lk === 'categories') return 'list';
   if (lk === 'date' || lk === 'due' || lk === 'created' || lk === 'updated') return 'date';
   if (lk === 'done' || lk === 'published' || lk === 'completed' || lk === 'draft') {
     return trimmed === '' ? 'checkbox' : 'text';
@@ -110,7 +120,7 @@ export function coerceValueForType(
     const str = Array.isArray(value) ? value.join(', ') : value;
     return str.trim().toLowerCase() === 'true' || str.trim().toLowerCase() === 'yes';
   }
-  if (nextType === 'list') {
+  if (nextType === 'list' || nextType === 'tags') {
     if (Array.isArray(value)) return value;
     if (typeof value === 'boolean') return [String(value)];
     return value
@@ -173,7 +183,7 @@ export function parseYamlFrontmatter(
       props.push({
         id,
         key,
-        type: 'list',
+        type: isTagsPropertyKey(key) ? 'tags' : 'list',
         value: items,
       });
       i = j;
@@ -192,7 +202,7 @@ export function parseYamlFrontmatter(
       props.push({
         id,
         key,
-        type: 'list',
+        type: isTagsPropertyKey(key) ? 'tags' : 'list',
         value: items,
       });
       i += 1;
@@ -205,7 +215,7 @@ export function parseYamlFrontmatter(
     let typedValue: string | boolean | string[] = unquoted;
     if (inferredType === 'checkbox') {
       typedValue = unquoted.toLowerCase() === 'true';
-    } else if (inferredType === 'list') {
+    } else if (inferredType === 'list' || inferredType === 'tags') {
       typedValue = unquoted
         ? unquoted
             .split(',')
@@ -244,7 +254,7 @@ export function serializeYamlFrontmatter(properties: FrontmatterProperty[]): str
   for (const prop of properties) {
     const cleanKey = prop.key.trim().replace(/[:\r\n]/g, '') || 'property';
 
-    if (prop.type === 'list') {
+    if (prop.type === 'list' || prop.type === 'tags') {
       const items = Array.isArray(prop.value)
         ? prop.value.map((v) => v.trim()).filter(Boolean)
         : String(prop.value)

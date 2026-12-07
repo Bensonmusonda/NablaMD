@@ -15,14 +15,17 @@ import {
   Link2,
   List,
   Plus,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
+import { dedupeTags, normalizeTag } from '../../shared/tags';
 import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
 import { sanitizeLinkHref } from '../lib/safeUrl';
 import {
   coerceValueForType,
   FrontmatterProperty,
+  isTagsPropertyKey,
   parseYamlFrontmatter,
   PROPERTY_TYPE_OPTIONS,
   PropertyType,
@@ -31,10 +34,11 @@ import {
 } from '../lib/frontmatter';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 
-interface PropertiesBlockProps {
+export interface PropertiesBlockProps {
   docId: string;
   frontmatterLines: string[];
   isLiveMode: boolean;
+  availableTags?: string[];
   onChangeFrontmatter: (nextRaw: string) => void;
   onRemoveFrontmatter: () => void;
   onWikiLinkClick: (target: string) => void;
@@ -51,6 +55,8 @@ export function renderPropertyTypeIcon(type: PropertyType, className = 'w-3.5 h-
       return <Calendar className={className} />;
     case 'list':
       return <List className={className} />;
+    case 'tags':
+      return <Tag className={className} />;
     case 'link':
       return <Link2 className={className} />;
     case 'text':
@@ -69,6 +75,7 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
   docId,
   frontmatterLines,
   isLiveMode,
+  availableTags = [],
   onChangeFrontmatter,
   onRemoveFrontmatter,
   onWikiLinkClick,
@@ -88,8 +95,14 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     | null
   >(null);
   const [listDrafts, setListDrafts] = useState<Record<number, string>>({});
+  const [tagDrafts, setTagDrafts] = useState<Record<number, string>>({});
+  const [openTagSuggestIdx, setOpenTagSuggestIdx] = useState<number | null>(null);
+  const [activeTagSuggestIdx, setActiveTagSuggestIdx] = useState<number>(-1);
   const keyInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
+  const tagInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const normalizedAvailableTags = useMemo(() => dedupeTags(availableTags), [availableTags]);
 
   const properties = useMemo(
     () => parseYamlFrontmatter(frontmatterLines, docId),
@@ -138,8 +151,79 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
   };
 
   const updatePropertyAt = (index: number, patch: Partial<FrontmatterProperty>) => {
-    const next = properties.map((p, idx) => (idx === index ? { ...p, ...patch } : p));
+    const next = properties.map((p, idx) => {
+      if (idx !== index) return p;
+      const merged: FrontmatterProperty = { ...p, ...patch };
+      if (isTagsPropertyKey(merged.key)) {
+        merged.type = 'tags';
+        if (!Array.isArray(merged.value)) {
+          merged.value = coerceValueForType(merged.value, 'tags');
+        }
+      } else if (merged.type === 'tags') {
+        merged.type = 'list';
+      }
+      return merged;
+    });
     commitProperties(next);
+  };
+
+  const commitTagsEdit = (index: number, nextTags: string[]) => {
+    const normalized = dedupeTags(nextTags);
+    updatePropertyAt(index, { type: 'tags', value: normalized });
+  };
+
+  const addTagsFromInput = (index: number, rawInput: string) => {
+    const target = properties[index];
+    if (!target) return;
+    const current = Array.isArray(target.value) ? target.value : [];
+    const existingNorm = new Set(current.map((t) => normalizeTag(t)).filter(Boolean));
+    const parts = rawInput.split(',');
+    const toAdd: string[] = [];
+    for (const part of parts) {
+      const norm = normalizeTag(part);
+      if (!norm || existingNorm.has(norm)) continue;
+      existingNorm.add(norm);
+      toAdd.push(norm);
+    }
+    setTagDrafts((prev) => ({ ...prev, [index]: '' }));
+    setActiveTagSuggestIdx(-1);
+    if (toAdd.length > 0) {
+      commitTagsEdit(index, [...current, ...toAdd]);
+    }
+  };
+
+  const removeTagAt = (index: number, itemIdx: number) => {
+    const target = properties[index];
+    if (!target) return;
+    const current = Array.isArray(target.value) ? target.value : [];
+    const remaining = current.filter((_, i) => i !== itemIdx);
+    commitTagsEdit(index, remaining);
+  };
+
+  const getTagSuggestionsForRow = (index: number, currentValues: string[]): string[] => {
+    if (normalizedAvailableTags.length === 0) return [];
+    const existingNorm = new Set(currentValues.map((t) => normalizeTag(t)).filter(Boolean));
+    const rawDraft = (tagDrafts[index] || '').trim().replace(/^#+/, '').toLowerCase();
+    const normQuery = normalizeTag(rawDraft) || rawDraft;
+
+    const candidates = normalizedAvailableTags.filter((tag) => {
+      if (existingNorm.has(tag)) return false;
+      if (!normQuery) return true;
+      return tag.includes(normQuery);
+    });
+
+    if (normQuery) {
+      candidates.sort((a, b) => {
+        const aStarts = a.startsWith(normQuery) ? 0 : 1;
+        const bStarts = b.startsWith(normQuery) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+        return a.localeCompare(b);
+      });
+    } else {
+      candidates.sort((a, b) => a.localeCompare(b));
+    }
+
+    return candidates.slice(0, 8);
   };
 
   const deletePropertyAt = (index: number) => {
@@ -161,7 +245,7 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     const copyProp: FrontmatterProperty = {
       id: `prop_dup_${Date.now()}_${index}`,
       key: candidate,
-      type: source.type,
+      type: isTagsPropertyKey(candidate) ? 'tags' : source.type === 'tags' ? 'list' : source.type,
       value: Array.isArray(source.value) ? [...source.value] : source.value,
     };
     const next = [...properties];
@@ -179,12 +263,40 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
   };
 
   const addProperty = (type: PropertyType = 'text') => {
+    if (type === 'tags') {
+      const existingTagsIdx = properties.findIndex((p) => isTagsPropertyKey(p.key));
+      if (existingTagsIdx !== -1) {
+        setCollapsed(false);
+        setShowSource(false);
+        requestAnimationFrame(() => {
+          tagInputRefs.current[existingTagsIdx]?.focus();
+        });
+        return;
+      }
+      const nextIndex = properties.length;
+      commitProperties([
+        ...properties,
+        {
+          id: `prop_new_${nextIndex}`,
+          key: 'tags',
+          type: 'tags',
+          value: [],
+        },
+      ]);
+      setCollapsed(false);
+      setShowSource(false);
+      requestAnimationFrame(() => {
+        tagInputRefs.current[nextIndex]?.focus();
+      });
+      return;
+    }
+
     const existingKeys = new Set(properties.map((p) => p.key.toLowerCase()));
     const baseName =
       type === 'date'
         ? 'date'
         : type === 'list'
-          ? 'tags'
+          ? 'list'
           : type === 'link'
             ? 'link'
             : type === 'checkbox'
@@ -240,12 +352,19 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     const target = properties[typeMenuState.index];
     if (!target) return [];
 
-    const items: ContextMenuItem[] = PROPERTY_TYPE_OPTIONS.map((opt) => ({
+    const isTagsRow = isTagsPropertyKey(target.key);
+    const selectableOptions = isTagsRow
+      ? PROPERTY_TYPE_OPTIONS.filter((o) => o.type === 'tags')
+      : PROPERTY_TYPE_OPTIONS.filter((o) => o.type !== 'tags');
+
+    const items: ContextMenuItem[] = selectableOptions.map((opt) => ({
       id: `type-${opt.type}`,
       label: opt.label,
       icon: renderPropertyTypeIcon(opt.type, 'w-3.5 h-3.5'),
       active: target.type === opt.type,
+      disabled: isTagsRow,
       onSelect: () => {
+        if (isTagsRow) return;
         const coerced = coerceValueForType(target.value, opt.type);
         updatePropertyAt(typeMenuState.index, {
           type: opt.type,
@@ -330,12 +449,13 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     if (!target) return [];
 
     const items: ContextMenuItem[] = [];
-    if (isLiveMode) {
+    const isTagsRow = isTagsPropertyKey(target.key);
+    if (isLiveMode && !isTagsRow) {
       items.push({
         id: 'prop-type-submenu',
         label: 'Property Type',
         icon: renderPropertyTypeIcon(target.type, 'w-3.5 h-3.5'),
-        children: PROPERTY_TYPE_OPTIONS.map((opt) => ({
+        children: PROPERTY_TYPE_OPTIONS.filter((opt) => opt.type !== 'tags').map((opt) => ({
           id: `ctx-type-${opt.type}`,
           label: opt.label,
           icon: renderPropertyTypeIcon(opt.type, 'w-3.5 h-3.5'),
@@ -512,6 +632,7 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
               <>
                 <button
                   type="button"
+                  data-properties-add-btn="true"
                   onClick={() => addProperty('text')}
                   className="min-h-[32px] px-2 rounded-lg text-xs font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA] hover:text-[#171717] sepia:hover:text-[#2C2218] dark:hover:text-white hover:bg-black/[0.045] sepia:hover:bg-[#E4DAC6]/70 dark:hover:bg-white/[0.06] inline-flex items-center gap-1 transition-colors cursor-pointer"
                 >
@@ -767,6 +888,180 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
                         )}
                       </div>
                     )}
+
+                    {prop.type === 'tags' && (() => {
+                      const tagItems = Array.isArray(prop.value) ? prop.value : [];
+                      const suggestions = isLiveMode
+                        ? getTagSuggestionsForRow(idx, tagItems)
+                        : [];
+                      const isDropdownOpen =
+                        isLiveMode && openTagSuggestIdx === idx && suggestions.length > 0;
+                      const listboxId = `prop-tags-listbox-${docId}-${idx}`;
+                      const activeOptionId =
+                        isDropdownOpen &&
+                        activeTagSuggestIdx >= 0 &&
+                        activeTagSuggestIdx < suggestions.length
+                          ? `${listboxId}-opt-${activeTagSuggestIdx}`
+                          : undefined;
+
+                      return (
+                        <div className="flex-1 min-w-0 flex flex-wrap items-center gap-1.5">
+                          {tagItems.map((rawTag, itemIdx) => {
+                            const displayLabel = rawTag.startsWith('#') ? rawTag : `#${rawTag}`;
+                            return (
+                              <span
+                                key={`${rawTag}-${itemIdx}`}
+                                data-tag-chip="true"
+                                className="inline-flex items-center gap-1 rounded-md bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] px-2 py-0.5 text-xs font-medium"
+                              >
+                                <span>{displayLabel}</span>
+                                {isLiveMode && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove tag ${rawTag}`}
+                                    onClick={() => removeTagAt(idx, itemIdx)}
+                                    className="opacity-70 hover:opacity-100 transition-opacity cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </span>
+                            );
+                          })}
+                          {isLiveMode && (
+                            <div className="relative flex-1 min-w-[96px]">
+                              <input
+                                ref={(el) => {
+                                  tagInputRefs.current[idx] = el;
+                                }}
+                                type="text"
+                                role="combobox"
+                                aria-label={`Add tag to ${prop.key}`}
+                                aria-expanded={isDropdownOpen}
+                                aria-autocomplete="list"
+                                aria-controls={isDropdownOpen ? listboxId : undefined}
+                                aria-activedescendant={activeOptionId}
+                                value={tagDrafts[idx] || ''}
+                                onFocus={() => {
+                                  setOpenTagSuggestIdx(idx);
+                                  setActiveTagSuggestIdx(-1);
+                                }}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val.includes(',')) {
+                                    addTagsFromInput(idx, val);
+                                  } else {
+                                    setTagDrafts((prev) => ({ ...prev, [idx]: val }));
+                                    setOpenTagSuggestIdx(idx);
+                                    setActiveTagSuggestIdx(-1);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  const draft = tagDrafts[idx] || '';
+                                  if (e.key === 'ArrowDown') {
+                                    if (suggestions.length > 0) {
+                                      e.preventDefault();
+                                      setOpenTagSuggestIdx(idx);
+                                      setActiveTagSuggestIdx((prev) =>
+                                        prev < suggestions.length - 1 ? prev + 1 : 0
+                                      );
+                                    }
+                                    return;
+                                  }
+                                  if (e.key === 'ArrowUp') {
+                                    if (isDropdownOpen && suggestions.length > 0) {
+                                      e.preventDefault();
+                                      setActiveTagSuggestIdx((prev) =>
+                                        prev > 0 ? prev - 1 : suggestions.length - 1
+                                      );
+                                    }
+                                    return;
+                                  }
+                                  if (e.key === 'Escape') {
+                                    if (isDropdownOpen) {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setOpenTagSuggestIdx(null);
+                                      setActiveTagSuggestIdx(-1);
+                                    }
+                                    return;
+                                  }
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    if (
+                                      isDropdownOpen &&
+                                      activeTagSuggestIdx >= 0 &&
+                                      activeTagSuggestIdx < suggestions.length
+                                    ) {
+                                      addTagsFromInput(idx, suggestions[activeTagSuggestIdx]);
+                                    } else if (draft.trim()) {
+                                      addTagsFromInput(idx, draft);
+                                    }
+                                    return;
+                                  }
+                                  if (e.key === ',') {
+                                    e.preventDefault();
+                                    if (draft.trim()) {
+                                      addTagsFromInput(idx, draft);
+                                    }
+                                    return;
+                                  }
+                                  if (e.key === 'Backspace' && !draft) {
+                                    if (tagItems.length > 0) {
+                                      removeTagAt(idx, tagItems.length - 1);
+                                    }
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const draft = tagDrafts[idx] || '';
+                                  if (draft.trim()) {
+                                    addTagsFromInput(idx, draft);
+                                  }
+                                  setOpenTagSuggestIdx((prev) => (prev === idx ? null : prev));
+                                  setActiveTagSuggestIdx(-1);
+                                }}
+                                placeholder="Add tag…"
+                                className="w-full bg-transparent text-[13px] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] placeholder:text-[#A3A3A3] sepia:placeholder:text-[#9E8B74] dark:placeholder:text-[#52525B] focus:outline-none min-h-[28px]"
+                              />
+                              {isDropdownOpen && (
+                                <div
+                                  id={listboxId}
+                                  role="listbox"
+                                  aria-label="Tag suggestions"
+                                  className="absolute left-0 top-full mt-1 z-30 min-w-[160px] max-w-[260px] max-h-48 overflow-y-auto rounded-lg border border-[#E5E5E2] sepia:border-[#DDD2BE] dark:border-[#262932] bg-white sepia:bg-[#FAF5EB] dark:bg-[#16181D] shadow-lg py-1"
+                                >
+                                  {suggestions.map((suggestion, sIdx) => {
+                                    const isActive = sIdx === activeTagSuggestIdx;
+                                    return (
+                                      <button
+                                        key={suggestion}
+                                        id={`${listboxId}-opt-${sIdx}`}
+                                        type="button"
+                                        role="option"
+                                        aria-selected={isActive}
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onMouseEnter={() => setActiveTagSuggestIdx(sIdx)}
+                                        onClick={() => addTagsFromInput(idx, suggestion)}
+                                        className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center gap-1.5 truncate cursor-pointer transition-colors ${
+                                          isActive
+                                            ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent-fg)] font-medium'
+                                            : 'text-[#262626] sepia:text-[#2C2218] dark:text-[#E4E4E7] hover:bg-black/[0.04] sepia:hover:bg-[#E4DAC6]/60 dark:hover:bg-white/[0.05]'
+                                        }`}
+                                      >
+                                        <span>{`#${suggestion}`}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {!isLiveMode && tagItems.length === 0 && (
+                            <span className="text-[13px] text-[#A3A3A3] dark:text-[#52525B]">—</span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {(prop.type === 'text' || prop.type === 'link') &&
                       (isLiveMode ? (

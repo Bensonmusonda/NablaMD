@@ -39,6 +39,7 @@ import {
   Undo2,
   WifiOff,
 } from 'lucide-react';
+import { dedupeTags, extractAllTags } from '../shared/tags';
 import { AiAssistantPane } from './components/AiAssistantPane';
 import { ContextMenu, ContextMenuItem } from './components/ContextMenu';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -180,6 +181,7 @@ function FolioWorkspaceShell() {
     isRemoteSyncing,
     toastMessage,
     activeWorkspace,
+    documents,
     activeDocument,
     plugins,
     proseFont,
@@ -235,6 +237,18 @@ function FolioWorkspaceShell() {
     }
     setShareModalOpen(true);
   }, [activeDocument, getLimit, sharesEnabled]);
+
+  const availableTags = React.useMemo(() => {
+    const activeId = activeDocument?.id;
+    const collected: string[] = [];
+    for (const doc of documents) {
+      if (doc.id === activeId) continue;
+      for (const tag of extractAllTags(doc.content)) {
+        collected.push(tag);
+      }
+    }
+    return dedupeTags(collected);
+  }, [activeDocument?.id, documents]);
 
   const editorRef = useRef<LiveMarkdownEditorHandle | null>(null);
   const activeDocRef = useRef(activeDocument);
@@ -759,6 +773,7 @@ function FolioWorkspaceShell() {
               onChangeContent={updateDocumentContent}
               onRenameTitle={(id, title) => void renameDocument(id, title)}
               onWikiLinkClick={(target) => void openWikiLink(target)}
+              availableTags={availableTags}
               onShowToast={showToast}
               onAskAiSelection={(snapshot) => {
                 setPinnedAiSelection(snapshot);

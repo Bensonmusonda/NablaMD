@@ -1,3 +1,5 @@
+import { isValidSingleHashTagToken } from './tags.ts';
+
 export const ALLOWED_EDIT_ACTION_TYPES = [
   'replace_text',
   'insert_after',
@@ -1518,9 +1520,13 @@ function validateLinesSyntax(
       return { ok: false, reason: 'list marker must be followed by a space' };
     }
 
-    // ATX headings must have a space after # (1-6 hashes)
+    // ATX headings must have a space after # (1-6 hashes), but a line starting with
+    // a valid single-# inline tag (e.g. `#physics`) is prose, not a malformed heading.
     if (INVALID_ATX_HEADING_RE.test(raw)) {
-      return { ok: false, reason: 'heading must have a space after #' };
+      const firstToken = raw.replace(/^ {0,3}/, '').split(/\s/, 1)[0];
+      if (!isValidSingleHashTagToken(firstToken)) {
+        return { ok: false, reason: 'heading must have a space after #' };
+      }
     }
 
     // Callout syntax: > [!type] (and reject bare [!type] missing leading >)

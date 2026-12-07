@@ -1,4 +1,5 @@
 import React from 'react';
+import { INLINE_TAG_CLASS, matchInlineTagAt } from '../../shared/tags';
 import { CODE_TOKEN_CLASSES, tokenizeCodeLines } from '../lib/codeHighlight';
 import { MarkdownBlock, parseMarkdownBlocks } from '../lib/markdownEngine';
 import { renderMathHtml } from '../lib/mathRender';
@@ -156,7 +157,7 @@ function ImagePlaceholder({ inline }: { inline?: boolean }) {
  * - Renders Markdown links `[label](url)` as non-clickable plain text, dropping any non-http/https/mailto URL.
  * - Renders inline math `$...$` via KaTeX with `trust: false`.
  */
-function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
+function renderSafeInline(text: string, depth = 0, prevCharHint?: string): React.ReactNode[] {
   if (!text) return [];
   if (depth > 4) return [text];
 
@@ -181,6 +182,29 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
       plainBuf += text[i + 1];
       i += 2;
       continue;
+    }
+
+    // HTML comment <!-- ... --> -> keep as escaped plain text, never parse tags inside
+    if (ch === '<' && text.startsWith('<!--', i)) {
+      const closeComment = text.indexOf('-->', i + 4);
+      if (closeComment !== -1) {
+        plainBuf += text.slice(i, closeComment + 3);
+        i = closeComment + 3;
+        continue;
+      }
+    }
+
+    // Bare URLs -> emit as plain text, never parse URL fragments as #tags
+    if (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M') {
+      const before = i > 0 ? text[i - 1] : prevCharHint;
+      if (before === undefined || /[\s(<[]/.test(before)) {
+        const urlMatch = /^(?:https?:\/\/|mailto:)[^\s<>)\]]+/i.exec(text.slice(i));
+        if (urlMatch) {
+          plainBuf += urlMatch[0];
+          i += urlMatch[0].length;
+          continue;
+        }
+      }
     }
 
     // Inline code `...`
@@ -299,7 +323,7 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
           flushPlain();
           nodes.push(
             <strong key={nextKey()} className="font-semibold">
-              <em className="italic">{renderSafeInline(text.slice(i + 3, end), depth + 1)}</em>
+              <em className="italic">{renderSafeInline(text.slice(i + 3, end), depth + 1, markerChar)}</em>
             </strong>
           );
           i = end + 3;
@@ -320,7 +344,7 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
           flushPlain();
           nodes.push(
             <strong key={nextKey()} className="font-semibold">
-              {renderSafeInline(text.slice(i + 2, end), depth + 1)}
+              {renderSafeInline(text.slice(i + 2, end), depth + 1, markerChar)}
             </strong>
           );
           i = end + 2;
@@ -336,7 +360,7 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
         flushPlain();
         nodes.push(
           <del key={nextKey()} className="opacity-75">
-            {renderSafeInline(text.slice(i + 2, end), depth + 1)}
+            {renderSafeInline(text.slice(i + 2, end), depth + 1, '~')}
           </del>
         );
         i = end + 2;
@@ -354,7 +378,7 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
             key={nextKey()}
             className="px-1 rounded bg-[var(--folio-accent-soft)] text-inherit"
           >
-            {renderSafeInline(text.slice(i + 2, end), depth + 1)}
+            {renderSafeInline(text.slice(i + 2, end), depth + 1, '=')}
           </mark>
         );
         i = end + 2;
@@ -373,10 +397,25 @@ function renderSafeInline(text: string, depth = 0): React.ReactNode[] {
         flushPlain();
         nodes.push(
           <em key={nextKey()} className="italic">
-            {renderSafeInline(text.slice(i + 1, end), depth + 1)}
+            {renderSafeInline(text.slice(i + 1, end), depth + 1, markerChar)}
           </em>
         );
         i = end + 1;
+        continue;
+      }
+    }
+
+    // Inline #tag -> styled plain React text node, never a link or raw HTML
+    if (ch === '#') {
+      const tagMatch = matchInlineTagAt(text, i, i === 0 ? prevCharHint : undefined);
+      if (tagMatch) {
+        flushPlain();
+        nodes.push(
+          <span key={nextKey()} data-tag={tagMatch.tag} className={INLINE_TAG_CLASS}>
+            {tagMatch.raw}
+          </span>
+        );
+        i = tagMatch.end;
         continue;
       }
     }

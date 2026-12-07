@@ -64,6 +64,7 @@ function getInlineLineProps(
     onOpenInlineMath: ctx.onOpenInlineMath,
     onKeyDownBlock: ctx.handleKeyDownBlock,
     onWikiLinkClick: ctx.onWikiLinkClick,
+    onTagClick: ctx.onTagClick,
     registerElement: ctx.registerElement,
   };
 }
@@ -113,6 +114,7 @@ function renderReadModeTextBlock(block: MarkdownBlock, ctx: BlockRendererContext
           text={block.content}
           inlinePlugins={ctx.inlinePlugins}
           onWikiLinkClick={ctx.onWikiLinkClick}
+          onTagClick={ctx.onTagClick}
         />
       </div>
     );
@@ -128,6 +130,7 @@ function renderReadModeTextBlock(block: MarkdownBlock, ctx: BlockRendererContext
         text={block.content}
         inlinePlugins={ctx.inlinePlugins}
         onWikiLinkClick={ctx.onWikiLinkClick}
+        onTagClick={ctx.onTagClick}
       />
     </div>
   );
@@ -139,6 +142,7 @@ const renderFrontmatterBlock: BlockRenderer = (block, _idx, ctx) => (
     docId={ctx.docId}
     frontmatterLines={block.frontmatterLines || []}
     isLiveMode={ctx.editorMode === 'live'}
+    availableTags={ctx.availableTags}
     onChangeFrontmatter={(nextRaw) => {
       ctx.replaceLines(block.startLine, block.endLine, nextRaw);
     }}
@@ -464,6 +468,7 @@ const renderBlockquoteLine = (
             text={block.content}
             inlinePlugins={ctx.inlinePlugins}
             onWikiLinkClick={ctx.onWikiLinkClick}
+            onTagClick={ctx.onTagClick}
           />
         ) : (
           '\u00a0'
@@ -541,6 +546,7 @@ const renderPluginBlock: BlockRenderer = (block, idx, ctx) => {
             text={block.content}
             inlinePlugins={ctx.inlinePlugins}
             onWikiLinkClick={ctx.onWikiLinkClick}
+            onTagClick={ctx.onTagClick}
           />
         </div>
       </div>
@@ -792,6 +798,7 @@ export function renderEditorBlockGroup(
             text={block.content}
             inlinePlugins={ctx.inlinePlugins}
             onWikiLinkClick={ctx.onWikiLinkClick}
+            onTagClick={ctx.onTagClick}
           />
         </div>
         {continuations.map(({ block: contBlock, idx: contIdx }) =>

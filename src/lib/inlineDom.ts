@@ -1,4 +1,9 @@
 import {
+  findNextInlineTagInLine,
+  INLINE_TAG_CLASS,
+  normalizeTag,
+} from '../../shared/tags';
+import {
   CompiledPlugin,
   formatMathText,
   PLUGIN_ACCENT_STYLES,
@@ -8,7 +13,7 @@ import { renderMathHtml } from './mathRender';
 import { SyntaxPlugin } from '../types/folio';
 
 export interface InlineToken {
-  kind: 'text' | 'bold' | 'italic' | 'code' | 'strike' | 'link' | 'plugin';
+  kind: 'text' | 'bold' | 'italic' | 'code' | 'strike' | 'link' | 'plugin' | 'tag';
   raw: string;
   prefix: string;
   inner: string;
@@ -33,7 +38,8 @@ interface RawMatchCandidate {
 
 function findNextInlineMatch(
   text: string,
-  inlinePlugins: CompiledPlugin[]
+  inlinePlugins: CompiledPlugin[],
+  prevChar?: string
 ): RawMatchCandidate | null {
   let best: RawMatchCandidate | null = null;
 
@@ -137,6 +143,19 @@ function findNextInlineMatch(
     }
   }
 
+  const tagMatch = findNextInlineTagInLine(text, prevChar);
+  if (tagMatch) {
+    consider({
+      index: tagMatch.start,
+      length: tagMatch.raw.length,
+      kind: 'tag',
+      prefix: '',
+      inner: tagMatch.raw,
+      suffix: '',
+      fullMatch: tagMatch.raw,
+    });
+  }
+
   return best;
 }
 
@@ -152,7 +171,8 @@ export function tokenizeInlineMarkdown(
   while (cursor < text.length && guard < 240) {
     guard += 1;
     const remaining = text.slice(cursor);
-    const chosen = findNextInlineMatch(remaining, inlinePlugins);
+    const prevChar = cursor > 0 ? text[cursor - 1] : undefined;
+    const chosen = findNextInlineMatch(remaining, inlinePlugins, prevChar);
 
     if (!chosen) {
       tokens.push({
@@ -202,6 +222,9 @@ function getCollapsedTokenDisplayClass(token: InlineToken): string {
   }
   if (token.kind === 'link') {
     return 'text-[var(--folio-accent-fg)] underline decoration-current/40 underline-offset-[3px] hover:decoration-current cursor-pointer';
+  }
+  if (token.kind === 'tag') {
+    return INLINE_TAG_CLASS;
   }
   if (token.kind === 'plugin' && token.plugin) {
     const styles = PLUGIN_ACCENT_STYLES[token.plugin.accentColor] || PLUGIN_ACCENT_STYLES.blue;
@@ -288,6 +311,18 @@ function createCollapsedTokenElement(
     plainEl.setAttribute('data-prefix-len', String(token.prefix.length));
     plainEl.textContent = token.inner;
     return plainEl;
+  }
+
+  if (token.kind === 'tag') {
+    const el = doc.createElement('span');
+    el.setAttribute('data-token-idx', String(tokenIdx));
+    el.setAttribute('data-md', 'tag');
+    el.setAttribute('data-tag', normalizeTag(token.raw));
+    el.setAttribute('data-raw', token.raw);
+    el.setAttribute('data-prefix-len', '0');
+    el.className = cls;
+    el.textContent = token.inner;
+    return el;
   }
 
   const tagMap: Record<string, string> = {
@@ -466,6 +501,9 @@ export function serializeInlineDomToMarkdown(root: HTMLElement): string {
         if (rawMatch) href = rawMatch[1];
       }
       return `[${inner}](${href})`;
+    }
+    if (mdType === 'tag') {
+      return Array.from(el.childNodes).map(walk).join('');
     }
     if (el.tagName.toLowerCase() === 'br') {
       return '';

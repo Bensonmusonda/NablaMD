@@ -37,6 +37,7 @@ npm run test:edits     # AI edit proposals schema, server validation, refund mat
 npm run test:headers   # Helmet Referrer-Policy, /s/* no-referrer/no-store/noindex & report-only CSP checks
 npm run test:shares    # Public share link token entropy, Pro gating, concurrency, generic 404, cascade & rate limits
 npm run test:xss       # SharedMarkdownRenderer XSS/nested-emphasis & editor URL scheme allowlist checks
+npm run test:tags      # Start-of-note '---' shortcut, tag normalization/extraction, frontmatter tags type & validator tests
 ```
 
 ### Firestore Rules Tests (Requires Firestore Emulator)

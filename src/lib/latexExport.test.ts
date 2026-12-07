@@ -425,4 +425,35 @@ describe('markdownToLatex — Unicode, emoji, nested inline, headings & footnote
     ].join('\n');
     assert.ok(tex.includes(expected), `Expected nested list structure:\n${expected}\n\nActual:\n${tex}`);
   });
+
+  it('handles YAML tags property and inline #tags without breaking LaTeX export', () => {
+    const md = [
+      '---',
+      'title: Tagged Note',
+      'tags:',
+      '  - physics',
+      '  - math/linear-algebra',
+      '---',
+      '',
+      '# Mechanics',
+      '',
+      'Review #physics, #math/linear-algebra, and #c_sharp before exam.',
+      '',
+      '#quantum',
+    ].join('\n');
+
+    const tex = markdownToLatex(md, 'Tagged Note');
+    // Frontmatter (including tags property) is omitted cleanly
+    assert.ok(!tex.includes('tags:'), 'YAML tags property should not leak into LaTeX body');
+    assert.ok(tex.includes('\\section{Mechanics}'));
+    // Every inline # must be escaped as \# and _ as \_
+    assert.ok(tex.includes('\\#physics'), `Expected escaped \\#physics in:\n${tex}`);
+    assert.ok(tex.includes('\\#math/linear-algebra'), `Expected escaped \\#math/linear-algebra in:\n${tex}`);
+    assert.ok(tex.includes('\\#c\\_sharp'), `Expected escaped \\#c\\_sharp in:\n${tex}`);
+    assert.ok(tex.includes('\\#quantum'), `Expected escaped \\#quantum in:\n${tex}`);
+    // No unescaped # anywhere in the exported document body
+    const body = tex.slice(tex.indexOf('\\begin{document}'));
+    assert.equal(/(^|[^\\])#/.test(body), false, `Found unescaped # in LaTeX body:\n${body}`);
+  });
 });
+

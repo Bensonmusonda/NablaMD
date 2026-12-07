@@ -2167,4 +2167,58 @@ test('Follow-up 3 tolerant matching: rejects ambiguous tolerant matches and enfo
   }
 });
 
+test('validateEditResult: accepts valid single-# inline tags at line start while still rejecting malformed headings', () => {
+  const note = ['# Notes', '', 'Intro paragraph.'].join('\n');
+
+  // 1) Valid single-# tags at start of line are accepted
+  for (const tagLine of ['#physics', '#physics #math/linear-algebra', '#c_sharp notes', '#café']) {
+    const edit: AiNoteEdit = { type: 'append', text: tagLine };
+    const applied = applyEditToText(note, edit);
+    assert.equal(applied.ok, true);
+    if (!applied.ok) continue;
+    const verdict = validateEditResult(note, edit, applied);
+    assert.equal(
+      verdict.ok,
+      true,
+      `Expected valid inline tag line ${JSON.stringify(tagLine)} to pass validation, got: ${verdict.ok ? 'ok' : verdict.reason}`
+    );
+  }
+
+  // 2) Multi-# without space and invalid single-# tokens are still rejected
+  for (const badLine of ['##Heading', '###Subheading', '#123', '#Heading: intro', '#---']) {
+    const edit: AiNoteEdit = { type: 'append', text: badLine };
+    const applied = applyEditToText(note, edit);
+    assert.equal(applied.ok, true);
+    if (!applied.ok) continue;
+    const verdict = validateEditResult(note, edit, applied);
+    assert.equal(
+      verdict.ok,
+      false,
+      `Expected malformed heading ${JSON.stringify(badLine)} to be rejected`
+    );
+    if (!verdict.ok) {
+      assert.match(verdict.reason, /heading must have a space after #/i);
+    }
+  }
+
+  // 3) End-to-end parseAndValidateEditNoteOutput accepts #physics and rejects ##Heading
+  const multiParaNote = ['# Notes', '', 'Intro paragraph.', '', 'Closing paragraph.'].join('\n');
+  const raw = JSON.stringify({
+    message: 'Add tags and a broken heading',
+    edits: [
+      { type: 'append', text: '#physics #mechanics' },
+      { type: 'insert_after', anchor: 'Intro paragraph.', text: '##BrokenHeading' },
+    ],
+  });
+  const parsed = parseAndValidateEditNoteOutput(raw, { scope: 'note', noteContent: multiParaNote });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.edits.length, 1);
+    assert.equal(parsed.edits[0].type, 'append');
+    assert.equal(parsed.dropped, 1);
+    assert.match(parsed.dropReasons[0] || '', /heading must have a space after #/i);
+  }
+});
+
+
 
