@@ -1151,45 +1151,144 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       let doneReceived = false;
 
       try {
-        const idToken = await user.getIdToken();
-        const res = await fetch('/api/ai/chat', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'text/event-stream, application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            messages: historyForApi,
-            scope: resolvedRequestAction === 'editNote' ? editScope : scope,
-            reasoning,
-            action: resolvedRequestAction,
-            actionLabel: resolvedActionLabel,
-            images:
-              pendingImages.length > 0
-                ? pendingImages.map((img) => ({
-                    data: img.dataUrl,
-                    mimeType: img.mimeType,
-                  }))
-                : undefined,
-            note: activeDocument
-              ? {
-                  id: activeDocument.id,
-                  title: activeDocument.title,
-                  content: activeDocument.content,
-                }
-              : null,
-            selectedText: selectionSnapshot?.text,
-            workspaceName: activeWorkspace?.name,
-            workspaceTitles:
-              resolvedRequestAction === 'editNote' ? undefined : workspaceDocs.map((d) => d.title),
-            workspaceNotes: workspaceNotesPayload,
-          }),
+        const requestBodyJson = JSON.stringify({
+          messages: historyForApi,
+          scope: resolvedRequestAction === 'editNote' ? editScope : scope,
+          reasoning,
+          action: resolvedRequestAction,
+          actionLabel: resolvedActionLabel,
+          images:
+            pendingImages.length > 0
+              ? pendingImages.map((img) => ({
+                  data: img.dataUrl,
+                  mimeType: img.mimeType,
+                }))
+              : undefined,
+          note: activeDocument
+            ? {
+                id: activeDocument.id,
+                title: activeDocument.title,
+                content: activeDocument.content,
+              }
+            : null,
+          selectedText: selectionSnapshot?.text,
+          workspaceName: activeWorkspace?.name,
+          workspaceTitles:
+            resolvedRequestAction === 'editNote' ? undefined : workspaceDocs.map((d) => d.title),
+          workspaceNotes: workspaceNotesPayload,
         });
 
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const WAKEUP_RETRY_BACKOFF_MS = [3_000, 8_000, 15_000] as const;
+
+        const sleepWithSignal = (ms: number, signal: AbortSignal): Promise<void> =>
+          new Promise((resolve, reject) => {
+            if (signal.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            const onAbort = () => {
+              window.clearTimeout(timerId);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            const timerId = window.setTimeout(() => {
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, ms);
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+
+        const pollServerHealth = async (signal: AbortSignal): Promise<boolean> => {
+          try {
+            const healthRes = await fetch('/api/health', {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal,
+            });
+            if (!healthRes.ok) return false;
+            const healthType = (healthRes.headers.get('content-type') || '').toLowerCase();
+            if (!healthType.includes('application/json')) return false;
+            const healthBody = (await healthRes.json()) as { ok?: boolean };
+            return healthBody?.ok === true;
+          } catch (healthErr) {
+            if ((healthErr as { name?: string })?.name === 'AbortError') {
+              throw healthErr;
+            }
+            return false;
+          }
+        };
+
+        let res: Response | null = null;
+        let contentType = '';
+
+        for (let attempt = 0; attempt <= WAKEUP_RETRY_BACKOFF_MS.length; attempt += 1) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const idToken = await user.getIdToken();
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+
+          res = await fetch('/api/ai/chat', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'text/event-stream, application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            signal: controller.signal,
+            body: requestBodyJson,
+          });
+
+          contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+          // Never retry after a 4xx response or once a valid SSE stream starts (credits reserved).
+          const is4xx = res.status >= 400 && res.status < 500;
+          const isEventStream = res.ok && contentType.includes('text/event-stream');
+          if (is4xx || isEventStream) {
+            break;
+          }
+
+          const isWakeupStatus = res.status === 502 || res.status === 503 || res.status === 504;
+          const isNonStreamResponse =
+            !contentType.includes('text/event-stream') &&
+            (res.ok || !contentType.includes('application/json'));
+          const shouldRetryWakeup = isWakeupStatus || isNonStreamResponse;
+
+          if (!shouldRetryWakeup || attempt >= WAKEUP_RETRY_BACKOFF_MS.length) {
+            break;
+          }
+
+          // Cancel/drain discarded non-stream body before sleeping
+          try {
+            await res.body?.cancel();
+          } catch {
+            // Ignore body cancel errors
+          }
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === modelMsgId
+                ? { ...m, statusNotice: 'Server is waking up, retrying...' }
+                : m
+            )
+          );
+
+          const delayMs = WAKEUP_RETRY_BACKOFF_MS[attempt];
+          const midpointMs = Math.floor(delayMs / 2);
+          await sleepWithSignal(midpointMs, controller.signal);
+          const awakeMidway = await pollServerHealth(controller.signal);
+          if (!awakeMidway) {
+            await sleepWithSignal(delayMs - midpointMs, controller.signal);
+            await pollServerHealth(controller.signal);
+          }
+        }
+
+        if (!res) {
+          throw new Error('Network error communicating with assistant.');
+        }
 
         if (!res.ok) {
           let errMessage = `Request failed (${res.status})`;
@@ -1266,6 +1365,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           );
           return;
         }
+
+        // Clear any wake-up retry notice once the SSE stream is connected
+        setMessages((prev) =>
+          prev.map((m) => (m.id === modelMsgId && m.statusNotice ? { ...m, statusNotice: undefined } : m))
+        );
 
         const reader = res.body?.getReader();
         if (!reader) {

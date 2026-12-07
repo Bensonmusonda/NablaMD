@@ -1,8 +1,12 @@
 import { ThinkingLevel, Type, type Schema } from '@google/genai';
 import {
   applyEditToText,
+  containsTargetText,
   findContainingBlockBounds,
-  findExactOnce,
+  findTargetOnce,
+  MULTIPLE_MATCHES_ERROR_MESSAGE,
+  OUTSIDE_SELECTION_ERROR_MESSAGE,
+  TARGET_NOT_FOUND_DROP_REASON,
   validateEditResult,
   type AiEditActionType,
   type AiNoteEdit,
@@ -523,47 +527,377 @@ function extractBalancedJsonObject(raw: string): string | null {
   return null;
 }
 
+export function isTruncatedFinishReason(finishReason: string | null | undefined): boolean {
+  if (typeof finishReason !== 'string') return false;
+  const normalized = finishReason.trim().toUpperCase();
+  return normalized === 'MAX_TOKENS' || normalized === 'LENGTH';
+}
+
 /**
- * Strictly parses the model's editNote JSON output.
- * Handles direct JSON, fenced ```json blocks, and prose-wrapped single JSON objects,
- * while rejecting malformed JSON or non-object payloads without an `edits` array.
+ * Returns the lowest `ThinkingLevel` supported by the SDK and configured model for
+ * mechanical `editNote` JSON generation.
+ * Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`)
+ * reject `ThinkingLevel.MINIMAL` with HTTP 400, so `ThinkingLevel.LOW` is their lowest valid level.
  */
-export function parseEditNoteJson(
-  rawText: string
-): { ok: true; value: { edits: unknown[]; message?: unknown } } | { ok: false } {
+export function resolveEditNoteThinkingLevel(
+  modelId: string = AI_LIMITS_CONFIG.modelId
+): ThinkingLevel {
+  const lower = modelId.trim().toLowerCase();
+  if (lower.includes('flash-lite')) {
+    return ThinkingLevel.MINIMAL;
+  }
+  return ThinkingLevel.LOW;
+}
+
+function isHexDigit(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+/**
+ * Repairs invalid backslash escapes inside JSON string literals (common in LaTeX like
+ * `\lambda`, `\det`, `\int`, `\alpha`, `\underline`) by doubling any `\` not followed
+ * by a valid JSON escape specifier (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`, or `uXXXX`).
+ */
+export function repairInvalidJsonBackslashes(raw: string): string {
+  let out = '';
+  let inString = false;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (!inString) {
+      out += ch;
+      if (ch === '"') inString = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      out += ch;
+      inString = false;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = raw[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        i += 1;
+        continue;
+      }
+      if (
+        next === '"' ||
+        next === '\\' ||
+        next === '/' ||
+        next === 'b' ||
+        next === 'f' ||
+        next === 'n' ||
+        next === 'r' ||
+        next === 't'
+      ) {
+        out += '\\' + next;
+        i += 2;
+        continue;
+      }
+      if (next === 'u') {
+        if (
+          i + 5 < raw.length &&
+          isHexDigit(raw[i + 2]) &&
+          isHexDigit(raw[i + 3]) &&
+          isHexDigit(raw[i + 4]) &&
+          isHexDigit(raw[i + 5])
+        ) {
+          out += raw.slice(i, i + 6);
+          i += 6;
+          continue;
+        }
+        out += '\\\\u';
+        i += 2;
+        continue;
+      }
+      out += '\\\\' + next;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function tryParseEditNoteObject(
+  candidate: string
+): { edits: unknown[]; message?: unknown } | null {
+  try {
+    const parsed: unknown = JSON.parse(candidate);
+    if (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Array.isArray((parsed as { edits?: unknown }).edits)
+    ) {
+      return parsed as { edits: unknown[]; message?: unknown };
+    }
+  } catch {
+    // Fall through
+  }
+  return null;
+}
+
+function tryParseJsonObjectWithRepair(objText: string): Record<string, unknown> | null {
+  const candidates = [objText];
+  const repaired = repairInvalidJsonBackslashes(objText);
+  if (repaired !== objText) candidates.push(repaired);
+
+  for (const c of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(c);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Try next
+    }
+  }
+  return null;
+}
+
+function salvageTruncatedEditNoteJson(raw: string): {
+  edits: unknown[];
+  hasIncompleteTail: boolean;
+  foundEditsArray: boolean;
+} {
+  // Strip optional leading markdown fence for truncated fenced JSON responses
+  let source = raw.trim();
+  const leadingFence = source.match(/^```(?:json)?\s*\r?\n?/i);
+  if (leadingFence) {
+    source = source.slice(leadingFence[0].length);
+    if (source.endsWith('```')) {
+      source = source.slice(0, -3);
+    }
+  }
+
+  const rootStart = source.indexOf('{');
+  if (rootStart === -1) {
+    return { edits: [], hasIncompleteTail: false, foundEditsArray: false };
+  }
+
+  // Locate the `"edits": [` array at root object depth 1
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  let arrayStart = -1;
+
+  for (let i = rootStart; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        if (depth === 1 && stringStart !== -1) {
+          const key = source.slice(stringStart + 1, i);
+          if (key === 'edits') {
+            let probe = i + 1;
+            while (probe < source.length && /\s/.test(source[probe])) probe += 1;
+            if (source[probe] === ':') {
+              probe += 1;
+              while (probe < source.length && /\s/.test(source[probe])) probe += 1;
+              if (source[probe] === '[') {
+                arrayStart = probe + 1;
+                break;
+              }
+            }
+          }
+        }
+        stringStart = -1;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stringStart = i;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+  }
+
+  if (arrayStart === -1) {
+    return { edits: [], hasIncompleteTail: false, foundEditsArray: false };
+  }
+
+  const salvagedEdits: unknown[] = [];
+  let hasIncompleteTail = false;
+  let pos = arrayStart;
+
+  while (pos < source.length) {
+    while (pos < source.length && /\s/.test(source[pos])) pos += 1;
+    if (pos >= source.length) {
+      hasIncompleteTail = true;
+      break;
+    }
+
+    const ch = source[pos];
+    if (ch === ']') {
+      // Array closed completely; check if outer JSON itself was cut off
+      const rest = source.slice(pos + 1).trim();
+      if (!rest.endsWith('}')) {
+        hasIncompleteTail = true;
+      }
+      break;
+    }
+
+    if (ch === ',') {
+      pos += 1;
+      while (pos < source.length && /\s/.test(source[pos])) pos += 1;
+      if (pos >= source.length) {
+        hasIncompleteTail = true;
+        break;
+      }
+      continue;
+    }
+
+    if (ch !== '{') {
+      hasIncompleteTail = true;
+      break;
+    }
+
+    // Scan one complete JSON object inside the edits array
+    const objStart = pos;
+    let objDepth = 0;
+    let objInString = false;
+    let objEscaped = false;
+    let objEnd = -1;
+
+    for (let j = objStart; j < source.length; j += 1) {
+      const c = source[j];
+      if (objInString) {
+        if (objEscaped) {
+          objEscaped = false;
+        } else if (c === '\\') {
+          objEscaped = true;
+        } else if (c === '"') {
+          objInString = false;
+        }
+        continue;
+      }
+      if (c === '"') {
+        objInString = true;
+      } else if (c === '{') {
+        objDepth += 1;
+      } else if (c === '}') {
+        objDepth -= 1;
+        if (objDepth === 0) {
+          objEnd = j;
+          break;
+        }
+      }
+    }
+
+    if (objEnd === -1) {
+      hasIncompleteTail = true;
+      break;
+    }
+
+    const objSlice = source.slice(objStart, objEnd + 1);
+    const parsedObj = tryParseJsonObjectWithRepair(objSlice);
+    if (parsedObj) {
+      salvagedEdits.push(parsedObj);
+    } else {
+      hasIncompleteTail = true;
+    }
+    pos = objEnd + 1;
+  }
+
+  return {
+    edits: salvagedEdits,
+    hasIncompleteTail,
+    foundEditsArray: true,
+  };
+}
+
+export type ParseEditNoteJsonResult =
+  | {
+      ok: true;
+      value: { edits: unknown[]; message?: unknown };
+      truncated?: boolean;
+      incompleteTailDropped?: boolean;
+    }
+  | {
+      ok: false;
+      truncated?: boolean;
+    };
+
+/**
+ * Parses the model's editNote JSON output using ordered candidates:
+ * 1. strict JSON.parse
+ * 2. fenced ```json block
+ * 3. balanced JSON object
+ * 4. the same candidates after repairing invalid backslash escapes
+ * 5. truncated-output salvage of every complete edit object in `"edits"`
+ */
+export function parseEditNoteJson(rawText: string): ParseEditNoteJsonResult {
   if (typeof rawText !== 'string') return { ok: false };
   const trimmed = rawText.trim();
   if (!trimmed) return { ok: false };
 
-  const candidates: string[] = [trimmed];
+  const baseCandidates: string[] = [trimmed];
 
   const fenceMatch = trimmed.match(/```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```/i);
   if (fenceMatch && fenceMatch[1]?.trim()) {
-    candidates.push(fenceMatch[1].trim());
+    const fenced = fenceMatch[1].trim();
+    if (!baseCandidates.includes(fenced)) {
+      baseCandidates.push(fenced);
+    }
   }
 
   const balanced = extractBalancedJsonObject(trimmed);
-  if (balanced && !candidates.includes(balanced)) {
-    candidates.push(balanced);
+  if (balanced && !baseCandidates.includes(balanced)) {
+    baseCandidates.push(balanced);
   }
 
-  for (const candidate of candidates) {
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      if (
-        parsed !== null &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed) &&
-        Array.isArray((parsed as { edits?: unknown }).edits)
-      ) {
-        return {
-          ok: true,
-          value: parsed as { edits: unknown[]; message?: unknown },
-        };
-      }
-    } catch {
-      // Try next extraction candidate
+  // Steps 1-3: strict JSON.parse on raw candidates
+  for (const candidate of baseCandidates) {
+    const parsed = tryParseEditNoteObject(candidate);
+    if (parsed) {
+      return { ok: true, value: parsed };
     }
+  }
+
+  // Step 4: same candidates after repairing invalid backslash escapes
+  for (const candidate of baseCandidates) {
+    const repaired = repairInvalidJsonBackslashes(candidate);
+    if (repaired === candidate) continue;
+    const parsed = tryParseEditNoteObject(repaired);
+    if (parsed) {
+      return { ok: true, value: parsed };
+    }
+  }
+
+  // Step 5: salvage complete edit objects from truncated JSON output
+  const salvaged = salvageTruncatedEditNoteJson(trimmed);
+  if (salvaged.foundEditsArray && salvaged.edits.length > 0) {
+    return {
+      ok: true,
+      value: { edits: salvaged.edits },
+      truncated: true,
+      incompleteTailDropped: salvaged.hasIncompleteTail,
+    };
+  }
+
+  if (salvaged.foundEditsArray && salvaged.hasIncompleteTail) {
+    return { ok: false, truncated: true };
   }
 
   return { ok: false };
@@ -630,29 +964,43 @@ export type ValidateEditNoteResult =
       dropped: number;
       dropReasons: string[];
       message?: string;
+      truncated?: boolean;
     }
   | {
       ok: false;
       reason: 'empty' | 'invalid_json';
+      truncated?: boolean;
     };
+
+export interface ValidateEditNoteOptions {
+  finishReason?: string | null;
+}
 
 /**
  * Server-side validation of model `editNote` output BEFORE returning anything to the client.
  * Always enforces limits strictly from `AI_LIMITS_CONFIG.editNote` (never client-supplied),
- * and simulates the batch in order on a scratch copy of the target text to enforce structural
- * invariants before returning edits to the client.
+ * uses exact-then-tolerant matching (preserving original text spans), and simulates the
+ * batch in order on a scratch copy of the target text to enforce structural invariants.
  */
 export function parseAndValidateEditNoteOutput(
   rawText: string,
-  context: EditNoteContext
+  context: EditNoteContext,
+  options?: ValidateEditNoteOptions
 ): ValidateEditNoteResult {
+  const finishTruncated = isTruncatedFinishReason(options?.finishReason);
+
   if (typeof rawText !== 'string' || !rawText.trim()) {
-    return { ok: false, reason: 'empty' };
+    return finishTruncated
+      ? { ok: false, reason: 'empty', truncated: true }
+      : { ok: false, reason: 'empty' };
   }
 
   const parsedCheck = parseEditNoteJson(rawText);
   if (!parsedCheck.ok) {
-    return { ok: false, reason: 'invalid_json' };
+    const isTruncated = finishTruncated || Boolean(parsedCheck.truncated);
+    return isTruncated
+      ? { ok: false, reason: 'invalid_json', truncated: true }
+      : { ok: false, reason: 'invalid_json' };
   }
 
   const limits = AI_LIMITS_CONFIG.editNote;
@@ -674,6 +1022,16 @@ export function parseAndValidateEditNoteOutput(
   const recordDrop = (reason: string): void => {
     dropped += 1;
     dropReasons.push(reason);
+  };
+
+  const formatTargetMatchFailure = (count: 0 | 2, needle: string): string => {
+    if (count === 2) {
+      return MULTIPLE_MATCHES_ERROR_MESSAGE;
+    }
+    if (context.scope === 'selection' && containsTargetText(context.noteContent, needle)) {
+      return OUTSIDE_SELECTION_ERROR_MESSAGE;
+    }
+    return TARGET_NOT_FOUND_DROP_REASON;
   };
 
   for (const rawItem of parsedCheck.value.edits) {
@@ -706,9 +1064,15 @@ export function parseAndValidateEditNoteOutput(
         continue;
       }
 
-      const match = findExactOnce(searchTarget, item.find);
+      const match = findTargetOnce(searchTarget, item.find);
       if (!match.ok) {
-        recordDrop(match.count === 2 ? 'target text appears more than once' : 'target text not found');
+        recordDrop(formatTargetMatchFailure(match.count, item.find));
+        continue;
+      }
+
+      const originalSpan = searchTarget.slice(match.start, match.end);
+      if (originalSpan.length > limits.maxFindChars || originalSpan === item.replace) {
+        recordDrop('invalid replace_text fields');
         continue;
       }
 
@@ -724,7 +1088,7 @@ export function parseAndValidateEditNoteOutput(
 
       const candidateEdit: AiNoteEdit = {
         type: 'replace_text',
-        find: item.find,
+        find: originalSpan,
         replace: item.replace,
         ...(note ? { note } : {}),
       };
@@ -758,9 +1122,15 @@ export function parseAndValidateEditNoteOutput(
         continue;
       }
 
-      const match = findExactOnce(searchTarget, item.anchor);
+      const match = findTargetOnce(searchTarget, item.anchor);
       if (!match.ok) {
-        recordDrop(match.count === 2 ? 'anchor text appears more than once' : 'anchor text not found');
+        recordDrop(formatTargetMatchFailure(match.count, item.anchor));
+        continue;
+      }
+
+      const originalSpan = searchTarget.slice(match.start, match.end);
+      if (originalSpan.length > limits.maxAnchorChars) {
+        recordDrop(`invalid ${item.type} fields`);
         continue;
       }
 
@@ -781,7 +1151,7 @@ export function parseAndValidateEditNoteOutput(
 
       const candidateEdit: AiNoteEdit = {
         type: item.type,
-        anchor: item.anchor,
+        anchor: originalSpan,
         text: item.text,
         ...(note ? { note } : {}),
       };
@@ -847,12 +1217,18 @@ export function parseAndValidateEditNoteOutput(
     recordDrop('unsupported edit action');
   }
 
+  if (parsedCheck.incompleteTailDropped) {
+    recordDrop('response was cut off');
+  }
+
+  const isTruncated = finishTruncated || Boolean(parsedCheck.truncated);
   return {
     ok: true,
     edits: validEdits,
     dropped,
     dropReasons,
     ...(message ? { message } : {}),
+    ...(isTruncated ? { truncated: true } : {}),
   };
 }
 
@@ -1033,7 +1409,7 @@ export function prepareAiChatRequest(
         cost,
         imageCount: 0,
         systemInstruction: buildEditNoteSystemInstruction(editScope),
-        thinkingLevel: body.reasoning === 'deep' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+        thinkingLevel: resolveEditNoteThinkingLevel(),
         contents: [
           {
             role: 'user',
@@ -1213,6 +1589,31 @@ export interface EditNoteModelOutcome {
   rawText: string;
   timedOut: boolean;
   lastErr: unknown;
+  finishReason?: string | null;
+}
+
+/**
+ * Returns true if the first `editNote` model attempt should be automatically retried ONCE
+ * (reusing the same credit reservation, no extra charge):
+ * - `invalid_json`, OR
+ * - truncated response with zero salvaged edits.
+ */
+export function shouldRetryEditNoteAttempt(
+  outcome: EditNoteModelOutcome,
+  validation: ValidateEditNoteResult | null
+): boolean {
+  if (outcome.lastErr || outcome.timedOut || !validation) {
+    return false;
+  }
+  if (!validation.ok && validation.reason === 'invalid_json') {
+    return true;
+  }
+  const truncated =
+    isTruncatedFinishReason(outcome.finishReason) || Boolean(validation.truncated);
+  if (truncated && (!validation.ok || validation.edits.length === 0)) {
+    return true;
+  }
+  return false;
 }
 
 export interface EditNoteLifecycleDeps {
@@ -1242,18 +1643,20 @@ export type EditNoteLifecycleResult =
       outcome: EditNoteModelOutcome;
       validation: ValidateEditNoteResult | null;
       refunded: boolean;
+      retried: boolean;
     };
 
 /**
  * Pure, testable orchestration for `editNote`:
  * validation (no charge on failure) -> credit reservation -> Gemini JSON call ->
- * server-side edit validation -> conditional refund.
+ * server-side edit validation -> optional single automatic retry on invalid JSON or
+ * truncated zero-salvage output -> conditional refund.
  *
  * Refund matrix (client connected):
  * - Gemini error: REFUND
  * - Timeout: REFUND
  * - Empty response: REFUND
- * - Invalid JSON: REFUND
+ * - Invalid JSON: REFUND (after 1 retry)
  * - Zero valid edits (empty edits array or all edits dropped): REFUND
  * - >= 1 valid edit: NO REFUND
  * - Client aborted/disconnected: NEVER REFUND
@@ -1289,14 +1692,29 @@ export async function executeEditNoteLifecycle(
   }
 
   const reservation = reserveResult.reservation;
-  const outcome = await deps.runModelJson(prepared);
-
-  const clientClosed = deps.isClientClosed();
-  const hasUpstreamFailure = Boolean(outcome.lastErr) || outcome.timedOut;
-  const validation =
+  let outcome = await deps.runModelJson(prepared);
+  let clientClosed = deps.isClientClosed();
+  let hasUpstreamFailure = Boolean(outcome.lastErr) || outcome.timedOut;
+  let validation =
     !clientClosed && !hasUpstreamFailure
-      ? parseAndValidateEditNoteOutput(outcome.rawText, prepared.editContext)
+      ? parseAndValidateEditNoteOutput(outcome.rawText, prepared.editContext, {
+          finishReason: outcome.finishReason,
+        })
       : null;
+
+  let retried = false;
+  if (!clientClosed && shouldRetryEditNoteAttempt(outcome, validation)) {
+    retried = true;
+    outcome = await deps.runModelJson(prepared);
+    clientClosed = deps.isClientClosed();
+    hasUpstreamFailure = Boolean(outcome.lastErr) || outcome.timedOut;
+    validation =
+      !clientClosed && !hasUpstreamFailure
+        ? parseAndValidateEditNoteOutput(outcome.rawText, prepared.editContext, {
+            finishReason: outcome.finishReason,
+          })
+        : null;
+  }
 
   const isEmptyOrInvalid = validation !== null && !validation.ok;
   const isZeroValidEdits =
@@ -1318,5 +1736,6 @@ export async function executeEditNoteLifecycle(
     outcome,
     validation,
     refunded,
+    retried,
   };
 }

@@ -17,7 +17,7 @@ export const db = (() => {
     return initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -28,7 +28,7 @@ export const db = (() => {
     try {
       return initializeFirestore(
         app,
-        { experimentalForceLongPolling: true },
+        { experimentalAutoDetectLongPolling: true },
         firebaseConfig.firestoreDatabaseId
       );
     } catch {
@@ -120,14 +120,20 @@ let onlineRetryArmed = false;
 function armOnlineConnectionRetry() {
   if (typeof window === 'undefined' || onlineRetryArmed) return;
   onlineRetryArmed = true;
-  window.addEventListener(
-    'online',
-    () => {
-      onlineRetryArmed = false;
-      void testFirestoreConnection();
-    },
-    { once: true }
-  );
+
+  const triggerRetry = () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    onlineRetryArmed = false;
+    window.removeEventListener('online', triggerRetry);
+    document.removeEventListener('visibilitychange', triggerRetry);
+    void testFirestoreConnection();
+  };
+
+  window.addEventListener('online', triggerRetry);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', triggerRetry);
+  }
 }
 
 export async function testFirestoreConnection(): Promise<boolean> {

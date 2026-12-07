@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ThinkingLevel } from '@google/genai';
 import {
   ALLOWED_AI_ACTIONS,
   buildEditNoteSystemInstruction,
   EDIT_NOTE_RESPONSE_SCHEMA,
   executeEditNoteLifecycle,
+  isTruncatedFinishReason,
   parseAndValidateEditNoteOutput,
   parseEditNoteJson,
   parseWhitelistedAction,
   prepareAiChatRequest,
+  repairInvalidJsonBackslashes,
+  resolveEditNoteThinkingLevel,
+  shouldRetryEditNoteAttempt,
   type AiChatRequestBody,
   type EditNoteModelOutcome,
 } from './aiChatLogic.ts';
@@ -17,10 +22,12 @@ import type { CreditReservation, ReserveCreditsResult } from './aiQuota.ts';
 import {
   applyEditToText,
   computeInlineDiff,
+  findTargetOnce,
   MULTIPLE_MATCHES_ERROR_MESSAGE,
   NOTE_CHANGED_ERROR_MESSAGE,
   OUTSIDE_SELECTION_ERROR_MESSAGE,
   parseMarkdownBlockSpans,
+  TARGET_NOT_FOUND_DROP_REASON,
   validateEditResult,
   type AiNoteEdit,
 } from '../src/lib/aiEdits.ts';
@@ -1686,4 +1693,478 @@ test('regression 8: CRLF note uses \\r\\n separators and keeps untouched text by
   );
   assert.equal(validateEditResult(crlfNote, appendEdit, appendRes).ok, true);
 });
+
+// ============================================================================
+// 8. Stage 5 A1 follow-up 3: editNote robustness (truncation, backslash repair,
+//    single retry, tolerant matching, messages, thinking/token config)
+// ============================================================================
+
+test('Follow-up 3 config: editNote maxOutputTokens defaults to 12288, chat stays 4096, lowest valid thinking level', () => {
+  assert.equal(AI_LIMITS_CONFIG.editNote.maxOutputTokens, 12_288);
+  assert.equal(AI_LIMITS_CONFIG.maxOutputTokens, 4096);
+
+  // Gemini 4 models reject MINIMAL with 400, so LOW is the lowest valid level;
+  // flash-lite models allow MINIMAL.
+  assert.equal(resolveEditNoteThinkingLevel('gemini-4-hydrogen'), ThinkingLevel.LOW);
+  assert.equal(resolveEditNoteThinkingLevel('gemini-4-carbon'), ThinkingLevel.LOW);
+  assert.equal(resolveEditNoteThinkingLevel('gemini-3.1-flash-lite-preview'), ThinkingLevel.MINIMAL);
+
+  const quickEdit = prepareAiChatRequest(makeEditRequestBody({ reasoning: 'quick' }));
+  assert.equal(quickEdit.ok, true);
+  if (quickEdit.ok) {
+    assert.equal(quickEdit.value.thinkingLevel, resolveEditNoteThinkingLevel());
+    assert.equal(quickEdit.value.billingAction, 'chat');
+    assert.equal(quickEdit.value.cost, AI_LIMITS_CONFIG.actionCosts.chat);
+  }
+
+  // Deep reasoning on editNote keeps billing unchanged while still using lowest valid thinking level
+  const deepEdit = prepareAiChatRequest(makeEditRequestBody({ reasoning: 'deep' }));
+  assert.equal(deepEdit.ok, true);
+  if (deepEdit.ok) {
+    assert.equal(deepEdit.value.thinkingLevel, resolveEditNoteThinkingLevel());
+    assert.equal(deepEdit.value.billingAction, 'deepReasoning');
+    assert.equal(deepEdit.value.cost, AI_LIMITS_CONFIG.actionCosts.deepReasoning);
+  }
+
+  assert.equal(isTruncatedFinishReason('MAX_TOKENS'), true);
+  assert.equal(isTruncatedFinishReason('LENGTH'), true);
+  assert.equal(isTruncatedFinishReason('STOP'), false);
+  assert.equal(isTruncatedFinishReason(undefined), false);
+});
+
+test('Follow-up 3 truncation salvage: 2 complete edits salvaged and 1 cut-off tail dropped with reason', () => {
+  const note = [
+    '# Linear Algebra',
+    '',
+    'An eigenvector satisfies $A v = \\lambda v$.',
+    '',
+    '## Eigenvalues',
+    '',
+    'Solve $\\det(A - \\lambda I) = 0$ for the spectrum.',
+  ].join('\n');
+
+  // Raw model output cut off mid-way through the 3rd edit object
+  const truncatedRaw =
+    '{"message":"Updated two sections","edits":[' +
+    '{"type":"replace_text","find":"An eigenvector satisfies $A v = \\\\lambda v$.","replace":"A nonzero eigenvector satisfies $A v = \\\\lambda v$.","reason":"clarify nonzero"},' +
+    '{"type":"replace_text","find":"Solve $\\\\det(A - \\\\lambda I) = 0$ for the spectrum.","replace":"Solve the characteristic equation $\\\\det(A - \\\\lambda I) = 0$.","reason":"name equation"},' +
+    '{"type":"append","text":"This third edit was cut off mid-sentence and never closed';
+
+  const parsed = parseEditNoteJson(truncatedRaw);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.truncated, true);
+    assert.equal(parsed.incompleteTailDropped, true);
+    assert.equal(parsed.value.edits.length, 2);
+  }
+
+  const validated = parseAndValidateEditNoteOutput(
+    truncatedRaw,
+    { scope: 'note', noteContent: note },
+    { finishReason: 'MAX_TOKENS' }
+  );
+  assert.equal(validated.ok, true);
+  if (validated.ok) {
+    assert.equal(validated.edits.length, 2);
+    assert.equal(validated.dropped, 1);
+    assert.equal(validated.truncated, true);
+    assert.ok(validated.dropReasons.includes('response was cut off'));
+  }
+
+  // Truncated with 0 complete edits returns invalid_json with truncated: true
+  const zeroSalvagedRaw = '{"message":"Cut off early","edits":[{"type":"replace_text","find":"An eigenvector';
+  const zeroRes = parseAndValidateEditNoteOutput(
+    zeroSalvagedRaw,
+    { scope: 'note', noteContent: note },
+    { finishReason: 'MAX_TOKENS' }
+  );
+  assert.equal(zeroRes.ok, false);
+  if (!zeroRes.ok) {
+    assert.equal(zeroRes.reason, 'invalid_json');
+    assert.equal(zeroRes.truncated, true);
+  }
+  assert.equal(
+    shouldRetryEditNoteAttempt(
+      { rawText: zeroSalvagedRaw, timedOut: false, lastErr: null, finishReason: 'MAX_TOKENS' },
+      zeroRes
+    ),
+    true
+  );
+});
+
+test('Follow-up 3 invalid backslash escapes in LaTeX find/replace are repaired cleanly', () => {
+  const note = [
+    '# Spectral Theory',
+    '',
+    'For an operator $A$, compute $\\det(A - \\lambda I) = 0$ and check $\\underline{\\alpha}$.',
+  ].join('\n');
+
+  // Model forgot to double-escape \d, \l, \u (invalid \u without 4 hex digits) and \a
+  const rawWithBadEscapes =
+    '{"message":"Clarified spectral formula","edits":[{"type":"replace_text",' +
+    '"find":"compute $\\det(A - \\lambda I) = 0$ and check $\\underline{\\alpha}$.",' +
+    '"replace":"compute $\\det(A - \\lambda I) = 0$ for $\\underline{\\alpha} \\in \\mathbb{C}$.",' +
+    '"reason":"specify field"}]}';
+
+  // Confirm raw JSON.parse fails before repair
+  assert.throws(() => JSON.parse(rawWithBadEscapes));
+
+  const repaired = repairInvalidJsonBackslashes(rawWithBadEscapes);
+  assert.doesNotThrow(() => JSON.parse(repaired));
+
+  const validated = parseAndValidateEditNoteOutput(rawWithBadEscapes, {
+    scope: 'note',
+    noteContent: note,
+  });
+  assert.equal(validated.ok, true);
+  if (!validated.ok) return;
+  assert.equal(validated.edits.length, 1);
+  assert.equal(validated.dropped, 0);
+
+  const applied = applyEditToText(note, validated.edits[0]);
+  assert.equal(applied.ok, true);
+  if (!applied.ok) return;
+  assert.ok(applied.content.includes('$\\det(A - \\lambda I) = 0$ for $\\underline{\\alpha} \\in \\mathbb{C}$.'));
+  assertUntouchedOutsideSplice(
+    note,
+    applied.content,
+    applied.spliceStart,
+    applied.spliceEnd,
+    applied.replacement
+  );
+});
+
+test('Follow-up 3 retry: happens once on invalid_json (same reservation) and refunds on second failure', async () => {
+  let reserveCalls = 0;
+  let refundCalls = 0;
+  let modelCalls = 0;
+
+  const res = await executeEditNoteLifecycle({
+    uid: 'u-retry-fail',
+    body: makeEditRequestBody(),
+    reserveCredits: async (_uid, cost) => {
+      reserveCalls += 1;
+      return { ok: true, reservation: makeReservation(cost) };
+    },
+    refundCredits: async () => {
+      refundCalls += 1;
+    },
+    runModelJson: async () => {
+      modelCalls += 1;
+      return { rawText: 'not valid json at all {{{', timedOut: false, lastErr: null, finishReason: 'STOP' };
+    },
+    isClientClosed: () => false,
+  });
+
+  assert.equal(res.stage, 'completed');
+  if (res.stage === 'completed') {
+    assert.equal(res.retried, true);
+    assert.equal(res.refunded, true);
+    assert.ok(res.validation !== null);
+    if (res.validation) {
+      assert.equal(res.validation.ok, false);
+    }
+  }
+  assert.equal(reserveCalls, 1, 'must reuse same credit reservation with no extra charge');
+  assert.equal(modelCalls, 2, 'must retry exactly once');
+  assert.equal(refundCalls, 1, 'must refund once after second failure');
+});
+
+test('Follow-up 3 retry: succeeds on second attempt after truncated 0-salvage without refund, skips retry if closed or salvaged', async () => {
+  // 1) First attempt truncated with 0 salvaged -> retry succeeds on attempt 2, no refund
+  let reserveCalls = 0;
+  let refundCalls = 0;
+  let modelCalls = 0;
+
+  const validJson = JSON.stringify({
+    message: 'Clarified eigenvector line',
+    edits: [
+      {
+        type: 'replace_text',
+        find: 'An eigenvector satisfies $A v = \\lambda v$.',
+        replace: 'A nonzero eigenvector satisfies $A v = \\lambda v$.',
+      },
+    ],
+  });
+
+  const recovered = await executeEditNoteLifecycle({
+    uid: 'u-retry-ok',
+    body: makeEditRequestBody(),
+    reserveCredits: async (_uid, cost) => {
+      reserveCalls += 1;
+      return { ok: true, reservation: makeReservation(cost) };
+    },
+    refundCredits: async () => {
+      refundCalls += 1;
+    },
+    runModelJson: async () => {
+      modelCalls += 1;
+      if (modelCalls === 1) {
+        return {
+          rawText: '{"message":"cut","edits":[{"type":"replace_text","find":"An eigen',
+          timedOut: false,
+          lastErr: null,
+          finishReason: 'MAX_TOKENS',
+        };
+      }
+      return { rawText: validJson, timedOut: false, lastErr: null, finishReason: 'STOP' };
+    },
+    isClientClosed: () => false,
+  });
+
+  assert.equal(recovered.stage, 'completed');
+  if (recovered.stage === 'completed') {
+    assert.equal(recovered.retried, true);
+    assert.equal(recovered.refunded, false);
+    assert.ok(recovered.validation !== null && recovered.validation.ok);
+    if (recovered.validation && recovered.validation.ok) {
+      assert.equal(recovered.validation.edits.length, 1);
+    }
+  }
+  assert.equal(reserveCalls, 1);
+  assert.equal(modelCalls, 2);
+  assert.equal(refundCalls, 0);
+
+  // 2) Client disconnected after attempt 1 -> NO retry, NO refund
+  let closedModelCalls = 0;
+  let closedRefundCalls = 0;
+  const closedRes = await executeEditNoteLifecycle({
+    uid: 'u-retry-closed',
+    body: makeEditRequestBody(),
+    reserveCredits: async (_uid, cost) => ({ ok: true, reservation: makeReservation(cost) }),
+    refundCredits: async () => {
+      closedRefundCalls += 1;
+    },
+    runModelJson: async () => {
+      closedModelCalls += 1;
+      return { rawText: '{bad', timedOut: false, lastErr: null, finishReason: 'STOP' };
+    },
+    isClientClosed: () => true,
+  });
+  assert.equal(closedRes.stage, 'completed');
+  if (closedRes.stage === 'completed') {
+    assert.equal(closedRes.retried, false);
+    assert.equal(closedRes.refunded, false);
+  }
+  assert.equal(closedModelCalls, 1);
+  assert.equal(closedRefundCalls, 0);
+
+  // 3) Truncated with >= 1 salvaged edit -> NO retry
+  let salvagedModelCalls = 0;
+  const salvagedRaw =
+    '{"message":"Partial","edits":[' +
+    '{"type":"replace_text","find":"An eigenvector satisfies $A v = \\\\lambda v$.","replace":"A nonzero eigenvector satisfies $A v = \\\\lambda v$."},' +
+    '{"type":"append","text":"cut off';
+  const salvagedRes = await executeEditNoteLifecycle({
+    uid: 'u-retry-salvaged',
+    body: makeEditRequestBody(),
+    reserveCredits: async (_uid, cost) => ({ ok: true, reservation: makeReservation(cost) }),
+    refundCredits: async () => {
+      throw new Error('should not refund when valid edits were salvaged');
+    },
+    runModelJson: async () => {
+      salvagedModelCalls += 1;
+      return { rawText: salvagedRaw, timedOut: false, lastErr: null, finishReason: 'MAX_TOKENS' };
+    },
+    isClientClosed: () => false,
+  });
+  assert.equal(salvagedRes.stage, 'completed');
+  if (salvagedRes.stage === 'completed') {
+    assert.equal(salvagedRes.retried, false);
+    assert.equal(salvagedRes.refunded, false);
+    assert.ok(salvagedRes.validation !== null && salvagedRes.validation.ok);
+    if (salvagedRes.validation && salvagedRes.validation.ok) {
+      assert.equal(salvagedRes.validation.edits.length, 1);
+      assert.equal(salvagedRes.validation.dropped, 1);
+    }
+  }
+  assert.equal(salvagedModelCalls, 1);
+});
+
+test('Follow-up 3 tolerant matching: NBSP, Unicode space, curly quotes, CRLF, trailing spaces preserve untouched bytes', () => {
+  const note = [
+    '# Prefix\u00A0Header   ',
+    '',
+    'We call\u00A0this “Cauchy’s\u2009Theorem”   ',
+    'Second line with trailing spaces.  ',
+    '',
+    'Footer\u00A0with “preserved” curly quotes & CRLF.',
+  ].join('\r\n');
+
+  // Model outputs straight quotes, regular ASCII spaces, LF, and trimmed line endings
+  const modelFind = 'We call this "Cauchy\'s Theorem"\nSecond line with trailing spaces.';
+  const expectedOriginalSpan =
+    'We call\u00A0this “Cauchy’s\u2009Theorem”   \r\nSecond line with trailing spaces.';
+
+  // Direct findTargetOnce check
+  const match = findTargetOnce(note, modelFind);
+  assert.equal(match.ok, true);
+  if (match.ok) {
+    assert.equal(note.slice(match.start, match.end), expectedOriginalSpan);
+  }
+
+  // Server validation rewrites candidate to exact original span and passes
+  const raw = JSON.stringify({
+    message: 'Clarified theorem wording',
+    edits: [
+      {
+        type: 'replace_text',
+        find: modelFind,
+        replace: "We call this Cauchy's Theorem.\r\nSecond line clarified.",
+      },
+    ],
+  });
+  const validated = parseAndValidateEditNoteOutput(raw, { scope: 'note', noteContent: note });
+  assert.equal(validated.ok, true);
+  if (!validated.ok) return;
+  assert.equal(validated.edits.length, 1);
+  assert.equal(validated.edits[0].type, 'replace_text');
+  if (validated.edits[0].type === 'replace_text') {
+    assert.equal(validated.edits[0].find, expectedOriginalSpan);
+  }
+
+  // Client apply works directly even with un-canonicalized modelFind and preserves untouched bytes
+  const applied = applyEditToText(note, {
+    type: 'replace_text',
+    find: modelFind,
+    replace: "We call this Cauchy's Theorem.\r\nSecond line clarified.",
+  });
+  assert.equal(applied.ok, true);
+  if (!applied.ok) return;
+  assert.equal(applied.expectedText, expectedOriginalSpan);
+  assertUntouchedOutsideSplice(
+    note,
+    applied.content,
+    applied.spliceStart,
+    applied.spliceEnd,
+    applied.replacement
+  );
+  // Header NBSP + trailing spaces and Footer curly quotes + NBSP + CRLF stay byte-identical
+  assert.ok(applied.content.startsWith('# Prefix\u00A0Header   \r\n\r\n'));
+  assert.ok(applied.content.endsWith('\r\n\r\nFooter\u00A0with “preserved” curly quotes & CRLF.'));
+  assert.equal(
+    validateEditResult(
+      note,
+      {
+        type: 'replace_text',
+        find: modelFind,
+        replace: "We call this Cauchy's Theorem.\r\nSecond line clarified.",
+      },
+      applied
+    ).ok,
+    true
+  );
+
+  // insert_after with tolerant anchor matching (curly quotes + NBSP)
+  const insertAfterApplied = applyEditToText(note, {
+    type: 'insert_after',
+    anchor: 'Footer with "preserved" curly quotes & CRLF.',
+    text: 'Appended remark.',
+  });
+  assert.equal(insertAfterApplied.ok, true);
+  if (insertAfterApplied.ok) {
+    assertUntouchedOutsideSplice(
+      note,
+      insertAfterApplied.content,
+      insertAfterApplied.spliceStart,
+      insertAfterApplied.spliceEnd,
+      insertAfterApplied.replacement
+    );
+    assert.ok(
+      insertAfterApplied.content.includes(
+        'Footer\u00A0with “preserved” curly quotes & CRLF.\r\n\r\nAppended remark.'
+      )
+    );
+  }
+});
+
+test('Follow-up 3 tolerant matching: rejects ambiguous tolerant matches and enforces selection range & new message', () => {
+  // Two lines differ only in NBSP/Unicode space/curly quotes/trailing spaces ->
+  // neither matches literally, both match after tolerant normalization -> rejected as ambiguous.
+  const purelyTolerantAmbiguous = [
+    '# Notes',
+    '',
+    'See “Lemma\u00A01” for details.',
+    '',
+    'See “Lemma\u20091” for details.  ',
+  ].join('\n');
+
+  const tolAmb = findTargetOnce(purelyTolerantAmbiguous, 'See "Lemma 1" for details.');
+  assert.equal(tolAmb.ok, false);
+  if (!tolAmb.ok) {
+    assert.equal(tolAmb.count, 2);
+  }
+
+  const ambRaw = JSON.stringify({
+    message: 'Update lemma',
+    edits: [
+      {
+        type: 'replace_text',
+        find: 'See "Lemma 1" for details.',
+        replace: 'See Lemma 1 (revised) for details.',
+      },
+    ],
+  });
+  const ambValidated = parseAndValidateEditNoteOutput(ambRaw, {
+    scope: 'note',
+    noteContent: purelyTolerantAmbiguous,
+  });
+  assert.equal(ambValidated.ok, true);
+  if (ambValidated.ok) {
+    assert.equal(ambValidated.edits.length, 0);
+    assert.equal(ambValidated.dropped, 1);
+    assert.ok(ambValidated.dropReasons.includes(MULTIPLE_MATCHES_ERROR_MESSAGE));
+  }
+
+  // Selection-range enforcement still rejects tolerant match outside selectedText
+  const selectionNote = 'Outside\u00A0“target” line.\n\nSelected paragraph here.';
+  const outsideRaw = JSON.stringify({
+    message: 'Outside edit',
+    edits: [
+      {
+        type: 'replace_text',
+        find: 'Outside "target" line.',
+        replace: 'Changed.',
+      },
+    ],
+  });
+  const outsideValidated = parseAndValidateEditNoteOutput(outsideRaw, {
+    scope: 'selection',
+    noteContent: selectionNote,
+    selectedText: 'Selected paragraph here.',
+  });
+  assert.equal(outsideValidated.ok, true);
+  if (outsideValidated.ok) {
+    assert.equal(outsideValidated.edits.length, 0);
+    assert.equal(outsideValidated.dropped, 1);
+    assert.ok(outsideValidated.dropReasons.includes(OUTSIDE_SELECTION_ERROR_MESSAGE));
+  }
+
+  // Updated not-found message for both replace_text and insert_after
+  const notFoundRaw = JSON.stringify({
+    message: 'Missing targets',
+    edits: [
+      { type: 'replace_text', find: 'Text that does not exist anywhere.', replace: 'Replacement.' },
+      { type: 'insert_after', anchor: 'Anchor that does not exist anywhere.', text: 'Inserted.' },
+    ],
+  });
+  const notFoundValidated = parseAndValidateEditNoteOutput(notFoundRaw, {
+    scope: 'note',
+    noteContent: selectionNote,
+  });
+  assert.equal(notFoundValidated.ok, true);
+  if (notFoundValidated.ok) {
+    assert.equal(notFoundValidated.edits.length, 0);
+    assert.equal(notFoundValidated.dropped, 2);
+    assert.deepEqual(notFoundValidated.dropReasons, [
+      TARGET_NOT_FOUND_DROP_REASON,
+      TARGET_NOT_FOUND_DROP_REASON,
+    ]);
+    assert.equal(
+      TARGET_NOT_FOUND_DROP_REASON,
+      "The AI quoted text that isn't in your note exactly. Try selecting that section and asking again."
+    );
+  }
+});
+
 

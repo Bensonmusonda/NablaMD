@@ -76,6 +76,157 @@ export function findExactOnce(haystack: string, needle: string): ExactOnceMatchR
   return { ok: true, start: first, end: first + needle.length };
 }
 
+interface NormalizedWithMap {
+  normalized: string;
+  origStarts: number[];
+  origEnds: number[];
+}
+
+function normalizeCharForTolerantMatch(ch: string): string {
+  const code = ch.charCodeAt(0);
+  // NBSP and Unicode Space Separators (Zs) -> ASCII space
+  if (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  ) {
+    return ' ';
+  }
+  // Curly single quotes -> straight '
+  if (code === 0x2018 || code === 0x2019 || code === 0x201a || code === 0x201b) {
+    return "'";
+  }
+  // Curly double quotes -> straight "
+  if (code === 0x201c || code === 0x201d || code === 0x201e || code === 0x201f) {
+    return '"';
+  }
+  return ch;
+}
+
+function isHorizontalWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t';
+}
+
+/**
+ * Normalizes NBSP/Unicode spaces to ASCII space, curly quotes to straight quotes,
+ * CRLF/CR to LF, and strips trailing horizontal whitespace on each line, while
+ * keeping an exact `[origStarts[k], origEnds[k])` index map back to the original text.
+ * Never constructs a RegExp.
+ */
+function normalizeForTolerantMatch(text: string): NormalizedWithMap {
+  const chars: string[] = [];
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+
+    if (ch === '\r') {
+      while (chars.length > 0 && isHorizontalWhitespace(chars[chars.length - 1])) {
+        chars.pop();
+        origStarts.pop();
+        origEnds.pop();
+      }
+      const nextIsLf = i + 1 < text.length && text[i + 1] === '\n';
+      chars.push('\n');
+      origStarts.push(i);
+      origEnds.push(nextIsLf ? i + 2 : i + 1);
+      i += nextIsLf ? 2 : 1;
+      continue;
+    }
+
+    if (ch === '\n') {
+      while (chars.length > 0 && isHorizontalWhitespace(chars[chars.length - 1])) {
+        chars.pop();
+        origStarts.pop();
+        origEnds.pop();
+      }
+      chars.push('\n');
+      origStarts.push(i);
+      origEnds.push(i + 1);
+      i += 1;
+      continue;
+    }
+
+    chars.push(normalizeCharForTolerantMatch(ch));
+    origStarts.push(i);
+    origEnds.push(i + 1);
+    i += 1;
+  }
+
+  while (chars.length > 0 && isHorizontalWhitespace(chars[chars.length - 1])) {
+    chars.pop();
+    origStarts.pop();
+    origEnds.pop();
+  }
+
+  return {
+    normalized: chars.join(''),
+    origStarts,
+    origEnds,
+  };
+}
+
+/**
+ * Finds `needle` in `haystack` using exact plain-string search first.
+ * If not found (`count === 0`), runs ONE tolerant pass normalizing Unicode spaces,
+ * curly quotes, CRLF->LF, and trailing per-line whitespace on both strings, mapping
+ * a unique match back to the exact original `[start, end)` span in `haystack`.
+ * Rejects ambiguous matches (`count === 2`) in either pass. Never uses RegExp.
+ */
+export function findTargetOnce(haystack: string, needle: string): ExactOnceMatchResult {
+  const exact = findExactOnce(haystack, needle);
+  if (exact.ok || exact.count === 2) {
+    return exact;
+  }
+  if (typeof haystack !== 'string' || typeof needle !== 'string' || needle.length === 0) {
+    return { ok: false, count: 0 };
+  }
+
+  const normNeedle = normalizeForTolerantMatch(needle).normalized;
+  if (normNeedle.length === 0) {
+    return { ok: false, count: 0 };
+  }
+
+  const normHaystack = normalizeForTolerantMatch(haystack);
+  const first = normHaystack.normalized.indexOf(normNeedle);
+  if (first === -1) {
+    return { ok: false, count: 0 };
+  }
+  const second = normHaystack.normalized.indexOf(normNeedle, first + 1);
+  if (second !== -1) {
+    return { ok: false, count: 2 };
+  }
+
+  return {
+    ok: true,
+    start: normHaystack.origStarts[first],
+    end: normHaystack.origEnds[first + normNeedle.length - 1],
+  };
+}
+
+/**
+ * Returns true if `needle` appears in `haystack` either verbatim or under the single
+ * tolerant normalization pass. Used to distinguish `outside_selection` from `not_found`.
+ */
+export function containsTargetText(haystack: string, needle: string): boolean {
+  if (typeof haystack !== 'string' || typeof needle !== 'string' || needle.length === 0) {
+    return false;
+  }
+  if (haystack.includes(needle)) {
+    return true;
+  }
+  const normNeedle = normalizeForTolerantMatch(needle).normalized;
+  if (normNeedle.length === 0) {
+    return false;
+  }
+  return normalizeForTolerantMatch(haystack).normalized.includes(normNeedle);
+}
+
 export type MarkdownBlockKind =
   | 'frontmatter'
   | 'fence'
@@ -689,6 +840,8 @@ export type ApplyEditResult =
 export const NOTE_CHANGED_ERROR_MESSAGE = "Note changed, can't apply";
 export const MULTIPLE_MATCHES_ERROR_MESSAGE = 'That text appears more than once';
 export const OUTSIDE_SELECTION_ERROR_MESSAGE = 'Edit is outside your selection';
+export const TARGET_NOT_FOUND_DROP_REASON =
+  "The AI quoted text that isn't in your note exactly. Try selecting that section and asking again.";
 
 /**
  * Pure function that re-verifies an AI edit against the current note content (and optional
@@ -761,9 +914,9 @@ export function applyEditToText(
       return { ok: false, reason: 'invalid_edit', message: NOTE_CHANGED_ERROR_MESSAGE };
     }
 
-    const match = findExactOnce(searchSlice, edit.find);
+    const match = findTargetOnce(searchSlice, edit.find);
     if (!match.ok) {
-      if (match.count === 0 && allowedRange !== undefined && content.includes(edit.find)) {
+      if (match.count === 0 && allowedRange !== undefined && containsTargetText(content, edit.find)) {
         return {
           ok: false,
           reason: 'outside_selection',
@@ -797,9 +950,9 @@ export function applyEditToText(
       return { ok: false, reason: 'invalid_edit', message: NOTE_CHANGED_ERROR_MESSAGE };
     }
 
-    const match = findExactOnce(searchSlice, edit.anchor);
+    const match = findTargetOnce(searchSlice, edit.anchor);
     if (!match.ok) {
-      if (match.count === 0 && allowedRange !== undefined && content.includes(edit.anchor)) {
+      if (match.count === 0 && allowedRange !== undefined && containsTargetText(content, edit.anchor)) {
         return {
           ok: false,
           reason: 'outside_selection',
@@ -860,9 +1013,9 @@ export function applyEditToText(
       return { ok: false, reason: 'invalid_edit', message: NOTE_CHANGED_ERROR_MESSAGE };
     }
 
-    const match = findExactOnce(searchSlice, edit.anchor);
+    const match = findTargetOnce(searchSlice, edit.anchor);
     if (!match.ok) {
-      if (match.count === 0 && allowedRange !== undefined && content.includes(edit.anchor)) {
+      if (match.count === 0 && allowedRange !== undefined && containsTargetText(content, edit.anchor)) {
         return {
           ok: false,
           reason: 'outside_selection',
@@ -1455,7 +1608,7 @@ export function validateEditResult(
   }
 
   if (edit.type === 'insert_after' || edit.type === 'insert_before') {
-    const anchorMatch = findExactOnce(sliceBefore, edit.anchor);
+    const anchorMatch = findTargetOnce(sliceBefore, edit.anchor);
     if (anchorMatch.ok) {
       for (const b of blocksBefore) {
         if (b.kind !== 'fence' && b.kind !== 'math-block') continue;
@@ -1490,7 +1643,7 @@ export function validateEditResult(
 
   // --- Invariant 3: Delimiter balance ---
   if (edit.type === 'replace_text') {
-    const delimCheck = validateReplaceDelimiters(edit.find, edit.replace);
+    const delimCheck = validateReplaceDelimiters(applyResult.expectedText, edit.replace);
     if (!delimCheck.ok) return delimCheck;
   } else {
     const delimCheck = validateInsertedDelimiters(edit.text);

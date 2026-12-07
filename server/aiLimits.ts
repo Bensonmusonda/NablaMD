@@ -79,6 +79,7 @@ export interface AiLimitsConfig {
     maxImageDimensionPx: number;
   };
   editNote: {
+    maxOutputTokens: number;
     maxEdits: number;
     maxFindChars: number;
     maxReplaceChars: number;
@@ -169,6 +170,7 @@ export const AI_LIMITS_CONFIG: AiLimitsConfig = {
     maxImageDimensionPx: 1600,
   },
   editNote: {
+    maxOutputTokens: 12_288,
     maxEdits: 20,
     maxFindChars: 2_000,
     maxReplaceChars: 4_000,

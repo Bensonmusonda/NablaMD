@@ -10,8 +10,11 @@ import { getPlanLimits } from './shared/plans.ts';
 import { AI_LIMITS_CONFIG } from './server/aiLimits.ts';
 import {
   type AiChatRequestBody,
+  isTruncatedFinishReason,
   parseAndValidateEditNoteOutput,
   prepareAiChatRequest,
+  shouldRetryEditNoteAttempt,
+  type ValidateEditNoteResult,
 } from './server/aiChatLogic.ts';
 import {
   consumePerMinuteToken,
@@ -1492,74 +1495,117 @@ async function startServer() {
     try {
       if (requestAction === 'editNote' && prepared.editContext) {
         let rawJsonText = '';
+        let finishReason: string | null = null;
+        let validation: ValidateEditNoteResult | null = null;
+        let retried = false;
 
-        for (let attempt = 1; attempt <= AI_LIMITS_CONFIG.maxRetryAttempts; attempt += 1) {
-          if (clientClosed || timedOut) break;
-          try {
-            const response = await ai.models.generateContent({
-              model: AI_LIMITS_CONFIG.modelId,
-              contents,
-              config: {
-                systemInstruction,
-                maxOutputTokens: AI_LIMITS_CONFIG.maxOutputTokens,
-                thinkingConfig: {
-                  thinkingLevel,
+        const runSingleEditNoteCall = async (): Promise<void> => {
+          rawJsonText = '';
+          finishReason = null;
+          lastErr = null;
+          for (let attempt = 1; attempt <= AI_LIMITS_CONFIG.maxRetryAttempts; attempt += 1) {
+            if (clientClosed || timedOut) break;
+            try {
+              const response = await ai.models.generateContent({
+                model: AI_LIMITS_CONFIG.modelId,
+                contents,
+                config: {
+                  systemInstruction,
+                  maxOutputTokens: AI_LIMITS_CONFIG.editNote.maxOutputTokens,
+                  thinkingConfig: {
+                    thinkingLevel,
+                  },
+                  responseMimeType: prepared.responseMimeType,
+                  responseSchema: prepared.responseSchema,
+                  abortSignal: abortController.signal,
                 },
-                responseMimeType: prepared.responseMimeType,
-                responseSchema: prepared.responseSchema,
-                abortSignal: abortController.signal,
-              },
-            });
-
-            if (response.usageMetadata) {
-              usageMeta = {
-                promptTokenCount: response.usageMetadata.promptTokenCount,
-                candidatesTokenCount: response.usageMetadata.candidatesTokenCount,
-                thoughtsTokenCount: response.usageMetadata.thoughtsTokenCount,
-                totalTokenCount: response.usageMetadata.totalTokenCount,
-              };
-            }
-            rawJsonText = typeof response.text === 'string' ? response.text : '';
-            lastErr = null;
-            break;
-          } catch (err) {
-            if (clientClosed) break;
-            lastErr = timedOut
-              ? Object.assign(new Error('AI_REQUEST_TIMEOUT'), { name: 'TimeoutError' })
-              : err;
-            if (timedOut) break;
-            const info = extractUpstreamError(err);
-            const canRetry = info.retryable && attempt < AI_LIMITS_CONFIG.maxRetryAttempts;
-            if (canRetry) {
-              const delayMs =
-                attempt === 1
-                  ? AI_LIMITS_CONFIG.retryBackoffMs[0]
-                  : AI_LIMITS_CONFIG.retryBackoffMs[1];
-              sendEvent({
-                type: 'status',
-                message: `High demand — retrying (${attempt + 1}/${AI_LIMITS_CONFIG.maxRetryAttempts})…`,
               });
-              try {
-                await sleepWithAbort(delayMs, abortController.signal);
-              } catch {
-                break;
+
+              if (response.usageMetadata) {
+                usageMeta = {
+                  promptTokenCount: response.usageMetadata.promptTokenCount,
+                  candidatesTokenCount: response.usageMetadata.candidatesTokenCount,
+                  thoughtsTokenCount: response.usageMetadata.thoughtsTokenCount,
+                  totalTokenCount: response.usageMetadata.totalTokenCount,
+                };
               }
-              continue;
+              const rawFinishReason = response.candidates?.[0]?.finishReason;
+              finishReason = typeof rawFinishReason === 'string' ? rawFinishReason : null;
+              rawJsonText = typeof response.text === 'string' ? response.text : '';
+              lastErr = null;
+              break;
+            } catch (err) {
+              if (clientClosed) break;
+              lastErr = timedOut
+                ? Object.assign(new Error('AI_REQUEST_TIMEOUT'), { name: 'TimeoutError' })
+                : err;
+              if (timedOut) break;
+              const info = extractUpstreamError(err);
+              const canRetry = info.retryable && attempt < AI_LIMITS_CONFIG.maxRetryAttempts;
+              if (canRetry) {
+                const delayMs =
+                  attempt === 1
+                    ? AI_LIMITS_CONFIG.retryBackoffMs[0]
+                    : AI_LIMITS_CONFIG.retryBackoffMs[1];
+                sendEvent({
+                  type: 'status',
+                  message: `High demand — retrying (${attempt + 1}/${AI_LIMITS_CONFIG.maxRetryAttempts})…`,
+                });
+                try {
+                  await sleepWithAbort(delayMs, abortController.signal);
+                } catch {
+                  break;
+                }
+                continue;
+              }
+              break;
             }
-            break;
           }
+        };
+
+        await runSingleEditNoteCall();
+
+        let hasUpstreamFailure = Boolean(lastErr) || timedOut;
+        validation =
+          !clientClosed && !hasUpstreamFailure
+            ? parseAndValidateEditNoteOutput(rawJsonText, prepared.editContext, {
+                finishReason,
+              })
+            : null;
+
+        // One automatic retry (same credit reservation, no extra charge) if the first attempt
+        // produced invalid JSON or was truncated with zero salvaged edits, only while connected
+        // and before the request timeout.
+        if (
+          !clientClosed &&
+          !timedOut &&
+          shouldRetryEditNoteAttempt(
+            { rawText: rawJsonText, timedOut, lastErr, finishReason },
+            validation
+          )
+        ) {
+          retried = true;
+          sendEvent({
+            type: 'status',
+            message: 'Retrying edit generation…',
+          });
+          await runSingleEditNoteCall();
+          hasUpstreamFailure = Boolean(lastErr) || timedOut;
+          validation =
+            !clientClosed && !hasUpstreamFailure
+              ? parseAndValidateEditNoteOutput(rawJsonText, prepared.editContext, {
+                  finishReason,
+                })
+              : null;
         }
 
-        const hasUpstreamFailure = Boolean(lastErr) || timedOut;
-        const validation =
-          !clientClosed && !hasUpstreamFailure
-            ? parseAndValidateEditNoteOutput(rawJsonText, prepared.editContext)
-            : null;
         const isEmpty = validation !== null && !validation.ok && validation.reason === 'empty';
         const isInvalidJson =
           validation !== null && !validation.ok && validation.reason === 'invalid_json';
         const isZeroValidEdits =
           validation !== null && validation.ok && validation.edits.length === 0;
+        const truncated =
+          isTruncatedFinishReason(finishReason) || Boolean(validation?.truncated);
 
         // Refund on Gemini error, timeout, empty response, invalid JSON, or zero valid edits
         // while the client is still connected. Never refund on client abort.
@@ -1591,6 +1637,7 @@ async function startServer() {
                     ? 'zero_valid_edits'
                     : 'ok';
 
+        // Never log note content or raw model text.
         console.log(
           JSON.stringify({
             event: 'ai_chat_usage',
@@ -1601,6 +1648,9 @@ async function startServer() {
             imageCount: 0,
             cost,
             refunded,
+            retried,
+            finishReason,
+            truncated,
             validEdits: validation && validation.ok ? validation.edits.length : 0,
             droppedEdits: validation && validation.ok ? validation.dropped : 0,
             model: AI_LIMITS_CONFIG.modelId,
