@@ -1,3 +1,5 @@
+import { dedupeTags } from '../../shared/tags';
+
 export type PropertyType = 'text' | 'number' | 'checkbox' | 'date' | 'list' | 'tags' | 'link';
 
 export interface FrontmatterProperty {
@@ -142,6 +144,61 @@ export function coerceValueForType(
   if (Array.isArray(value)) return value.join(', ');
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return value;
+}
+
+export type ConvertPropertyToTagsReason =
+  | 'ok'
+  | 'already_tags'
+  | 'tags_exists'
+  | 'out_of_range';
+
+export interface ConvertPropertyToTagsResult {
+  properties: FrontmatterProperty[];
+  changed: boolean;
+  reason: ConvertPropertyToTagsReason;
+}
+
+/**
+ * Converts a non-tags property row at `index` into the canonical `tags` property:
+ * renames its key to `"tags"` in place, sets type `'tags'`, coerces its value
+ * using `coerceValueForType(..., 'tags')`, and normalizes + deduplicates entries.
+ */
+export function convertPropertyToTags(
+  properties: readonly FrontmatterProperty[],
+  index: number
+): ConvertPropertyToTagsResult {
+  if (!Number.isInteger(index) || index < 0 || index >= properties.length) {
+    return { properties: [...properties], changed: false, reason: 'out_of_range' };
+  }
+
+  const target = properties[index];
+  if (isTagsPropertyKey(target.key) || target.type === 'tags') {
+    return { properties: [...properties], changed: false, reason: 'already_tags' };
+  }
+
+  const hasExistingTags = properties.some(
+    (p, i) => i !== index && (isTagsPropertyKey(p.key) || p.type === 'tags')
+  );
+  if (hasExistingTags) {
+    return { properties: [...properties], changed: false, reason: 'tags_exists' };
+  }
+
+  const coerced = coerceValueForType(target.value, 'tags');
+  const rawList = Array.isArray(coerced) ? coerced : [];
+  const normalizedTags = dedupeTags(rawList);
+
+  const next = properties.map((p, i) =>
+    i === index
+      ? {
+          ...p,
+          key: 'tags',
+          type: 'tags' as const,
+          value: normalizedTags,
+        }
+      : p
+  );
+
+  return { properties: next, changed: true, reason: 'ok' };
 }
 
 export function parseYamlFrontmatter(

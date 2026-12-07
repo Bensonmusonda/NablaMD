@@ -10,6 +10,8 @@ import {
 import { applyEditToText, validateEditResult } from './aiEdits.ts';
 import { getDashShortcutAction } from '../src/components/editor/useLiveBlockKeyboard.ts';
 import {
+  convertPropertyToTags,
+  FrontmatterProperty,
   getPropertyTypeHint,
   inferPropertyType,
   parseYamlFrontmatter,
@@ -456,3 +458,121 @@ test('AI edit validator: accepts valid #tag lines and rejects ##Heading / invali
     }
   }
 });
+
+// ============================================================================
+// 8. convertPropertyToTags helper
+// ============================================================================
+
+test('convertPropertyToTags: text, comma list, list with mixed case/duplicates, number, checkbox, existing tags, out of range', () => {
+  // 1) Text value: renames to 'tags' in place (preserving position) and normalizes
+  const textProps: FrontmatterProperty[] = [
+    { id: 'p0', key: 'title', type: 'text', value: 'Mechanics' },
+    { id: 'p1', key: 'topic', type: 'text', value: '  #Linear Algebra  ' },
+    { id: 'p2', key: 'status', type: 'text', value: 'draft' },
+  ];
+  const fromText = convertPropertyToTags(textProps, 1);
+  assert.equal(fromText.changed, true);
+  assert.equal(fromText.reason, 'ok');
+  assert.equal(fromText.properties.length, 3);
+  assert.equal(fromText.properties[0].key, 'title');
+  assert.deepEqual(fromText.properties[1], {
+    id: 'p1',
+    key: 'tags',
+    type: 'tags',
+    value: ['linear-algebra'],
+  });
+  assert.equal(fromText.properties[2].key, 'status');
+
+  // 2) Comma-separated text list: split, normalized, deduped, invalid numeric dropped
+  const csvProps: FrontmatterProperty[] = [
+    { id: 'p0', key: 'keywords', type: 'text', value: 'Physics, #Math/Calc, physics, 123, Quantum Mechanics' },
+  ];
+  const fromCsv = convertPropertyToTags(csvProps, 0);
+  assert.equal(fromCsv.changed, true);
+  assert.equal(fromCsv.reason, 'ok');
+  assert.deepEqual(fromCsv.properties[0], {
+    id: 'p0',
+    key: 'tags',
+    type: 'tags',
+    value: ['physics', 'math/calc', 'quantum-mechanics'],
+  });
+
+  // 3) Existing list with mixed case and duplicates
+  const listProps: FrontmatterProperty[] = [
+    {
+      id: 'p0',
+      key: 'categories',
+      type: 'list',
+      value: ['Physics', '#MATH/Linear', 'physics', '  math/linear  ', 'Quantum'],
+    },
+  ];
+  const fromList = convertPropertyToTags(listProps, 0);
+  assert.equal(fromList.changed, true);
+  assert.equal(fromList.reason, 'ok');
+  assert.deepEqual(fromList.properties[0], {
+    id: 'p0',
+    key: 'tags',
+    type: 'tags',
+    value: ['physics', 'math/linear', 'quantum'],
+  });
+
+  // 4) Number value -> pure digits are not valid tags, coerces sensibly to empty []
+  const numProps: FrontmatterProperty[] = [
+    { id: 'p0', key: 'priority', type: 'number', value: '42' },
+  ];
+  const fromNum = convertPropertyToTags(numProps, 0);
+  assert.equal(fromNum.changed, true);
+  assert.equal(fromNum.reason, 'ok');
+  assert.deepEqual(fromNum.properties[0], {
+    id: 'p0',
+    key: 'tags',
+    type: 'tags',
+    value: [],
+  });
+
+  // 5) Checkbox values -> coerce to single normalized tag ('true' / 'false')
+  const boolTrueProps: FrontmatterProperty[] = [
+    { id: 'p0', key: 'done', type: 'checkbox', value: true },
+  ];
+  const fromBoolTrue = convertPropertyToTags(boolTrueProps, 0);
+  assert.equal(fromBoolTrue.changed, true);
+  assert.equal(fromBoolTrue.reason, 'ok');
+  assert.deepEqual(fromBoolTrue.properties[0], {
+    id: 'p0',
+    key: 'tags',
+    type: 'tags',
+    value: ['true'],
+  });
+
+  const boolFalseProps: FrontmatterProperty[] = [
+    { id: 'p0', key: 'archived', type: 'checkbox', value: false },
+  ];
+  const fromBoolFalse = convertPropertyToTags(boolFalseProps, 0);
+  assert.equal(fromBoolFalse.changed, true);
+  assert.deepEqual(fromBoolFalse.properties[0].value, ['false']);
+
+  // 6) Existing tags row present (case-insensitive) -> no change
+  const withTagsProps: FrontmatterProperty[] = [
+    { id: 'p0', key: 'Tags', type: 'tags', value: ['physics'] },
+    { id: 'p1', key: 'topic', type: 'text', value: 'calculus' },
+  ];
+  const whenTagsExists = convertPropertyToTags(withTagsProps, 1);
+  assert.equal(whenTagsExists.changed, false);
+  assert.equal(whenTagsExists.reason, 'tags_exists');
+  assert.deepEqual(whenTagsExists.properties, withTagsProps);
+
+  // Target row is already tags -> no change
+  const alreadyTags = convertPropertyToTags(withTagsProps, 0);
+  assert.equal(alreadyTags.changed, false);
+  assert.equal(alreadyTags.reason, 'already_tags');
+  assert.deepEqual(alreadyTags.properties, withTagsProps);
+
+  // 7) Index out of range -> no change
+  for (const badIndex of [-1, 2, 99, 0.5]) {
+    const oob = convertPropertyToTags(withTagsProps, badIndex);
+    assert.equal(oob.changed, false);
+    assert.equal(oob.reason, 'out_of_range');
+    assert.deepEqual(oob.properties, withTagsProps);
+  }
+});
+

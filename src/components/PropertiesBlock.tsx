@@ -24,6 +24,7 @@ import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
 import { sanitizeLinkHref } from '../lib/safeUrl';
 import {
   coerceValueForType,
+  convertPropertyToTags,
   FrontmatterProperty,
   isTagsPropertyKey,
   parseYamlFrontmatter,
@@ -347,31 +348,61 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     },
   });
 
+  const buildTypeOptionItems = (rowIndex: number, idPrefix: string): ContextMenuItem[] => {
+    const target = properties[rowIndex];
+    if (!target) return [];
+
+    const isTagsRow = isTagsPropertyKey(target.key) || target.type === 'tags';
+    const hasOtherTagsRow = properties.some(
+      (p, i) => i !== rowIndex && (isTagsPropertyKey(p.key) || p.type === 'tags')
+    );
+
+    const selectableOptions = isTagsRow
+      ? PROPERTY_TYPE_OPTIONS.filter((o) => o.type === 'tags')
+      : PROPERTY_TYPE_OPTIONS;
+
+    return selectableOptions.map((opt) => {
+      if (opt.type === 'tags' && !isTagsRow) {
+        return {
+          id: `${idPrefix}-${opt.type}`,
+          label: hasOtherTagsRow ? 'Tags (already exists)' : opt.label,
+          icon: renderPropertyTypeIcon(opt.type, 'w-3.5 h-3.5'),
+          active: false,
+          disabled: hasOtherTagsRow,
+          onSelect: () => {
+            if (hasOtherTagsRow) return;
+            const result = convertPropertyToTags(properties, rowIndex);
+            if (!result.changed) return;
+            commitProperties(result.properties);
+            onShowToast?.('Renamed to tags');
+          },
+        };
+      }
+
+      return {
+        id: `${idPrefix}-${opt.type}`,
+        label: opt.label,
+        icon: renderPropertyTypeIcon(opt.type, 'w-3.5 h-3.5'),
+        active: target.type === opt.type,
+        disabled: isTagsRow,
+        onSelect: () => {
+          if (isTagsRow) return;
+          const coerced = coerceValueForType(target.value, opt.type);
+          updatePropertyAt(rowIndex, {
+            type: opt.type,
+            value: coerced,
+          });
+        },
+      };
+    });
+  };
+
   const typeMenuItems: ContextMenuItem[] = useMemo(() => {
     if (!typeMenuState) return [];
     const target = properties[typeMenuState.index];
     if (!target) return [];
 
-    const isTagsRow = isTagsPropertyKey(target.key);
-    const selectableOptions = isTagsRow
-      ? PROPERTY_TYPE_OPTIONS.filter((o) => o.type === 'tags')
-      : PROPERTY_TYPE_OPTIONS.filter((o) => o.type !== 'tags');
-
-    const items: ContextMenuItem[] = selectableOptions.map((opt) => ({
-      id: `type-${opt.type}`,
-      label: opt.label,
-      icon: renderPropertyTypeIcon(opt.type, 'w-3.5 h-3.5'),
-      active: target.type === opt.type,
-      disabled: isTagsRow,
-      onSelect: () => {
-        if (isTagsRow) return;
-        const coerced = coerceValueForType(target.value, opt.type);
-        updatePropertyAt(typeMenuState.index, {
-          type: opt.type,
-          value: coerced,
-        });
-      },
-    }));
+    const items = buildTypeOptionItems(typeMenuState.index, 'type');
 
     items.push({
       id: 'delete-prop',
@@ -383,7 +414,7 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     });
 
     return items;
-  }, [properties, typeMenuState]);
+  }, [onShowToast, properties, typeMenuState]);
 
   const addTypeMenuItems: ContextMenuItem[] = useMemo(
     () =>
@@ -449,25 +480,13 @@ export const PropertiesBlock: React.FC<PropertiesBlockProps> = ({
     if (!target) return [];
 
     const items: ContextMenuItem[] = [];
-    const isTagsRow = isTagsPropertyKey(target.key);
+    const isTagsRow = isTagsPropertyKey(target.key) || target.type === 'tags';
     if (isLiveMode && !isTagsRow) {
       items.push({
         id: 'prop-type-submenu',
         label: 'Property Type',
         icon: renderPropertyTypeIcon(target.type, 'w-3.5 h-3.5'),
-        children: PROPERTY_TYPE_OPTIONS.filter((opt) => opt.type !== 'tags').map((opt) => ({
-          id: `ctx-type-${opt.type}`,
-          label: opt.label,
-          icon: renderPropertyTypeIcon(opt.type, 'w-3.5 h-3.5'),
-          active: target.type === opt.type,
-          onSelect: () => {
-            const coerced = coerceValueForType(target.value, opt.type);
-            updatePropertyAt(idx, {
-              type: opt.type,
-              value: coerced,
-            });
-          },
-        })),
+        children: buildTypeOptionItems(idx, 'ctx-type'),
       });
     }
 
