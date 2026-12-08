@@ -28,6 +28,9 @@ import {
   createStarterDataset,
   createSyntaxBenchmarkDocument,
   createVectorCalculusShowcaseDocument,
+  LEGACY_STARTER_DOC_IDS_FOR_MIGRATION,
+  migrateLegacyStarterContent,
+  migrateLegacyWelcomeTitle,
 } from '../lib/defaults';
 import {
   auth,
@@ -65,6 +68,7 @@ const ACCENT_STORAGE_KEY = 'folio_accent_palette';
 const FONT_STORAGE_KEY = 'folio_prose_font';
 const BENCHMARK_SEEDED_PREFIX = 'folio_benchmark_seeded_v1_';
 const SHOWCASE_SEEDED_PREFIX = 'folio_nabla_showcase_seeded_v1_';
+const WELCOME_RENAMED_PREFIX = 'folio_welcome_renamed_v1_';
 const CONTENT_SYNC_DEBOUNCE_MS = 2500;
 const CONTENT_SYNC_MAX_WAIT_MS = 12000;
 const LOCAL_PERSIST_DEBOUNCE_MS = 450;
@@ -337,6 +341,7 @@ function loadLocalSnapshot(): LocalSnapshot {
       try {
         localStorage.setItem(`${BENCHMARK_SEEDED_PREFIX}local`, '1');
         localStorage.setItem(`${SHOWCASE_SEEDED_PREFIX}local`, '1');
+        localStorage.setItem(`${WELCOME_RENAMED_PREFIX}local`, '1');
       } catch {
         // Ignore storage restrictions
       }
@@ -370,6 +375,24 @@ function loadLocalSnapshot(): LocalSnapshot {
           }
         }
         localStorage.setItem(showcaseMarker, '1');
+      }
+      const welcomeMarker = `${WELCOME_RENAMED_PREFIX}local`;
+      if (!localStorage.getItem(welcomeMarker)) {
+        const starterIds = new Set<string>(LEGACY_STARTER_DOC_IDS_FOR_MIGRATION);
+        docs = docs.map((d) => {
+          if (!starterIds.has(d.id)) return d;
+          const nextTitle =
+            d.id === 'doc_welcome_folio' ? migrateLegacyWelcomeTitle(d.title) : null;
+          const nextContent = migrateLegacyStarterContent(d.content);
+          if (!nextTitle && !nextContent) return d;
+          return {
+            ...d,
+            title: nextTitle ?? d.title,
+            content: nextContent ?? d.content,
+            updatedAt: Date.now(),
+          };
+        });
+        localStorage.setItem(welcomeMarker, '1');
       }
     } catch {
       // Ignore storage restrictions
@@ -744,6 +767,38 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             // Ignore storage restrictions
           }
         }
+
+        const welcomeMarker = `${WELCOME_RENAMED_PREFIX}${uid}`;
+        let welcomeMigratedLocal = false;
+        try {
+          welcomeMigratedLocal = localStorage.getItem(welcomeMarker) === '1';
+        } catch {
+          welcomeMigratedLocal = false;
+        }
+
+        if (!welcomeMigratedLocal) {
+          for (const starterDocId of LEGACY_STARTER_DOC_IDS_FOR_MIGRATION) {
+            const docRef = doc(db, `users/${uid}/documents`, starterDocId);
+            const snap = await getDoc(docRef);
+            if (!snap.exists()) continue;
+            const data = snap.data();
+            const curTitle = typeof data.title === 'string' ? data.title : '';
+            const curContent = typeof data.content === 'string' ? data.content : '';
+            const nextTitle =
+              starterDocId === 'doc_welcome_folio' ? migrateLegacyWelcomeTitle(curTitle) : null;
+            const nextContent = migrateLegacyStarterContent(curContent);
+            if (!nextTitle && !nextContent) continue;
+            const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+            if (nextTitle) patch.title = nextTitle.slice(0, 160);
+            if (nextContent) patch.content = nextContent.slice(0, 250000);
+            await updateDoc(docRef, patch);
+          }
+          try {
+            localStorage.setItem(welcomeMarker, '1');
+          } catch {
+            // Ignore storage restrictions
+          }
+        }
         return 'seeded';
       }
 
@@ -813,6 +868,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       try {
         localStorage.setItem(`${BENCHMARK_SEEDED_PREFIX}${uid}`, '1');
         localStorage.setItem(`${SHOWCASE_SEEDED_PREFIX}${uid}`, '1');
+        localStorage.setItem(`${WELCOME_RENAMED_PREFIX}${uid}`, '1');
       } catch {
         // Ignore storage restrictions
       }

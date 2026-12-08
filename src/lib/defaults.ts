@@ -68,6 +68,28 @@ export const BUILTIN_PLUGINS: Omit<SyntaxPlugin, 'ownerId' | 'createdAt' | 'upda
   },
 ];
 
+export const LEGACY_STARTER_DOC_IDS_FOR_MIGRATION = [
+  'doc_welcome_folio',
+  'doc_plugin_guide',
+  'doc_syntax_benchmark',
+] as const;
+
+export function migrateLegacyWelcomeTitle(title: string): string | null {
+  if (title.trim().toLowerCase() === 'welcome to folio') {
+    return 'Welcome to NablaMD';
+  }
+  return null;
+}
+
+export function migrateLegacyStarterContent(content: string): string | null {
+  let next = content;
+  next = next.replaceAll('[[Welcome to Folio]]', '[[Welcome to NablaMD]]');
+  next = next.replaceAll('Folio treats markdown syntax', 'NablaMD treats markdown syntax');
+  next = next.replaceAll('Folio Syntax Benchmark', 'NablaMD Syntax Benchmark');
+  next = next.replaceAll('rule in Folio.', 'rule in NablaMD.');
+  return next !== content ? next : null;
+}
+
 export function createSyntaxBenchmarkDocument(
   ownerId: string,
   workspaceId = 'ws_field_notes',
