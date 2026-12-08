@@ -209,6 +209,76 @@ Wide multi-column table demonstrating horizontal scroll on narrow screens with b
   };
 }
 
+export function createVectorCalculusShowcaseDocument(
+  ownerId: string,
+  workspaceId = 'ws_field_notes',
+  now = Date.now()
+): MarkdownDocument {
+  return {
+    id: 'doc_nabla_showcase',
+    ownerId,
+    workspaceId,
+    folderId: '',
+    title: "Vector Calculus & Maxwell's Equations",
+    content: `---
+course: Electromagnetism II
+status: Verified
+updated: 2026-12-08
+tags:
+  - physics
+  - vector-calculus
+  - electromagnetism
+---
+
+# Maxwell's Equations in Differential Form
+
+The nabla operator $\\nabla = (\\partial_x, \\partial_y, \\partial_z)$ unifies ==divergence, curl, and gradient== across classical field theory. Pair these notes with [[Architecture Roadmap]] or customize inline notation in [[Plugin Studio Guide]] #nabla #maxwell
+
+> [!NOTE] In differential form, Maxwell's equations connect local field flux and circulation directly to charge density $\\rho$ and current density $\\mathbf{J}$ at every point in space.
+
+$$\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}, \\qquad \\nabla \\cdot \\mathbf{B} = 0$$
+
+$$\\nabla \\times \\mathbf{E} = -\\frac{\\partial \\mathbf{B}}{\\partial t}, \\qquad \\nabla \\times \\mathbf{B} = \\mu_0 \\mathbf{J} + \\mu_0 \\varepsilon_0 \\frac{\\partial \\mathbf{E}}{\\partial t}$$
+
+---
+
+## Operator & Law Summary
+
+| Law | Differential Form | Physical Meaning | Primary Source |
+| :--- | :--- | :--- | :--- |
+| **Gauss's Law** | $\\nabla \\cdot \\mathbf{E} = \\rho / \\varepsilon_0$ | Electric flux diverges from net charge | Charge density $\\rho$ |
+| **Gauss's Law (Magnetism)** | $\\nabla \\cdot \\mathbf{B} = 0$ | No isolated magnetic monopoles exist | Closed field loops |
+| **Faraday's Law** | $\\nabla \\times \\mathbf{E} = -\\partial_t \\mathbf{B}$ | Changing magnetic fields induce curl in $\\mathbf{E}$ | Time-varying $\\mathbf{B}$ |
+| **Ampère–Maxwell Law** | $\\nabla \\times \\mathbf{B} = \\mu_0(\\mathbf{J} + \\varepsilon_0 \\partial_t \\mathbf{E})$ | Currents and displacement flux generate $\\mathbf{B}$ | Current $\\mathbf{J}$ & $\\partial_t \\mathbf{E}$ |
+
+---
+
+## Numerical Divergence Check
+
+\`\`\`py
+import numpy as np
+
+def divergence_3d(fx: np.ndarray, fy: np.ndarray, fz: np.ndarray, h: float) -> np.ndarray:
+    """Compute central-difference divergence on a uniform 3D grid."""
+    dfx = np.gradient(fx, h, axis=0)
+    dfy = np.gradient(fy, h, axis=1)
+    dfz = np.gradient(fz, h, axis=2)
+    return dfx + dfy + dfz
+\`\`\`
+
+---
+
+## Review Checklist
+
+- [x] Verify integral-to-differential equivalence via Divergence and Stokes' theorems @done
+- [x] Confirm vacuum wave speed relation $\\mu_0 \\varepsilon_0 = 1 / c^2$ @done
+- [ ] Derive the free-space wave equation $\\nabla^2 \\mathbf{E} = \\mu_0 \\varepsilon_0 \\frac{\\partial^2 \\mathbf{E}}{\\partial t^2}$ @doing
+- [ ] Export polished lecture notes to LaTeX (\`.tex\`) and PDF @todo`,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export function createStarterDataset(ownerId: string): {
   workspaces: Workspace[];
   folders: Folder[];
@@ -283,6 +353,7 @@ export function syncWorkspace(name: string) {
       createdAt: now,
       updatedAt: now,
     },
+    createVectorCalculusShowcaseDocument(ownerId, wsId, now - 15000),
     createSyntaxBenchmarkDocument(ownerId, wsId, now - 30000),
     {
       id: 'doc_plugin_guide',

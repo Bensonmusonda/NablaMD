@@ -24,7 +24,11 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { createStarterDataset, createSyntaxBenchmarkDocument } from '../lib/defaults';
+import {
+  createStarterDataset,
+  createSyntaxBenchmarkDocument,
+  createVectorCalculusShowcaseDocument,
+} from '../lib/defaults';
 import {
   auth,
   db,
@@ -60,6 +64,7 @@ const THEME_STORAGE_KEY = 'folio_theme';
 const ACCENT_STORAGE_KEY = 'folio_accent_palette';
 const FONT_STORAGE_KEY = 'folio_prose_font';
 const BENCHMARK_SEEDED_PREFIX = 'folio_benchmark_seeded_v1_';
+const SHOWCASE_SEEDED_PREFIX = 'folio_nabla_showcase_seeded_v1_';
 const CONTENT_SYNC_DEBOUNCE_MS = 2500;
 const CONTENT_SYNC_MAX_WAIT_MS = 12000;
 const LOCAL_PERSIST_DEBOUNCE_MS = 450;
@@ -331,6 +336,7 @@ function loadLocalSnapshot(): LocalSnapshot {
     if (!raw) {
       try {
         localStorage.setItem(`${BENCHMARK_SEEDED_PREFIX}local`, '1');
+        localStorage.setItem(`${SHOWCASE_SEEDED_PREFIX}local`, '1');
       } catch {
         // Ignore storage restrictions
       }
@@ -352,6 +358,18 @@ function loadLocalSnapshot(): LocalSnapshot {
           }
         }
         localStorage.setItem(localMarker, '1');
+      }
+      const showcaseMarker = `${SHOWCASE_SEEDED_PREFIX}local`;
+      if (!localStorage.getItem(showcaseMarker)) {
+        if (!docs.some((d) => d.id === 'doc_nabla_showcase')) {
+          const fieldNotesWs =
+            parsed.workspaces.find((w) => w.name.trim().toLowerCase() === 'field notes') ||
+            parsed.workspaces[0];
+          if (fieldNotesWs) {
+            docs = [...docs, createVectorCalculusShowcaseDocument('local', fieldNotesWs.id)];
+          }
+        }
+        localStorage.setItem(showcaseMarker, '1');
       }
     } catch {
       // Ignore storage restrictions
@@ -689,6 +707,43 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             // Ignore storage restrictions
           }
         }
+
+        const showcaseMarker = `${SHOWCASE_SEEDED_PREFIX}${uid}`;
+        let showcaseSeededLocal = false;
+        try {
+          showcaseSeededLocal = localStorage.getItem(showcaseMarker) === '1';
+        } catch {
+          showcaseSeededLocal = false;
+        }
+
+        if (!showcaseSeededLocal) {
+          const showcaseRef = doc(db, `users/${uid}/documents`, 'doc_nabla_showcase');
+          const existingShowcase = await getDoc(showcaseRef);
+          if (!existingShowcase.exists()) {
+            const fieldNotesWs =
+              existingWs.docs.find(
+                (w) => String(w.data().name || '').trim().toLowerCase() === 'field notes'
+              ) || existingWs.docs[0];
+            if (fieldNotesWs) {
+              const showcaseDoc = createVectorCalculusShowcaseDocument(uid, fieldNotesWs.id);
+              await setDoc(showcaseRef, {
+                id: showcaseDoc.id,
+                ownerId: uid,
+                workspaceId: fieldNotesWs.id,
+                folderId: '',
+                title: showcaseDoc.title.slice(0, 160),
+                content: showcaseDoc.content.slice(0, 250000),
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+          try {
+            localStorage.setItem(showcaseMarker, '1');
+          } catch {
+            // Ignore storage restrictions
+          }
+        }
         return 'seeded';
       }
 
@@ -757,6 +812,7 @@ export const FolioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await batch.commit();
       try {
         localStorage.setItem(`${BENCHMARK_SEEDED_PREFIX}${uid}`, '1');
+        localStorage.setItem(`${SHOWCASE_SEEDED_PREFIX}${uid}`, '1');
       } catch {
         // Ignore storage restrictions
       }
