@@ -10,6 +10,7 @@ import {
   validateEditResult,
   type AiEditActionType,
   type AiNoteEdit,
+  type DroppedEditDetail,
 } from '../shared/aiEdits.ts';
 import { AI_LIMITS_CONFIG, type AiActionKind } from './aiLimits.ts';
 import {
@@ -481,6 +482,7 @@ export function buildEditNoteSystemInstruction(scope: 'note' | 'selection'): str
     '4. {"type":"append","text":"<markdown to append>","note":"<optional <= 120 chars>"}',
     '   - Adds to the end of the note (or end of the selection in selection scope).',
     scopeRule,
+    '- `find` must be copied exactly from the note, character for character, including LaTeX delimiters and backslashes. Use the shortest span that is unique (one line or less, never across paragraphs). Do not quote text that another edit in this response changes; combine them into one edit instead.',
     `- Make the smallest edits that satisfy the request. At most ${limits.maxEdits} edits per response. Edits must not overlap each other.`,
     '- Preserve NablaMD Markdown and KaTeX conventions (`$...$` inline math, `$$...$$` display math, GFM tables, `- [ ]` tasks, `[[Wiki-Links]]`).',
     '- Match the surrounding format: same list marker (-, *, +, 1.), same indentation and same spacing between blocks as the neighbouring lines.',
@@ -957,12 +959,86 @@ function targetsOverlap(a: AcceptedEditTarget, b: AcceptedEditTarget): boolean {
   return false;
 }
 
+export interface EditNoteNotFoundDiagnostic {
+  event: 'edit_note_not_found';
+  action: 'replace_text' | 'insert_after' | 'insert_before';
+  findLength: number;
+  hasNewline: boolean;
+  hasDollarOrBackslash: boolean;
+  foundInOriginal: boolean;
+  scope: 'note' | 'selection';
+  reason: string;
+}
+
+export interface EditNoteRepairCandidate {
+  type: 'replace_text' | 'insert_after' | 'insert_before';
+  note?: string;
+  text: string;
+}
+
+export interface EditNoteDropRecord {
+  reason: string;
+  notFound: boolean;
+  detail: DroppedEditDetail | null;
+  repairCandidate?: EditNoteRepairCandidate;
+}
+
+/**
+ * Shapes a dropped raw edit item into a safe client-display `DroppedEditDetail`.
+ * - Includes ONLY `type`, optional `note`, intended `text` (from `replace` or `text`), and `reason`.
+ * - NEVER includes `find` or `anchor`.
+ * - Enforces existing char caps from `AI_LIMITS_CONFIG.editNote`.
+ */
+export function shapeDroppedEditDetail(rawItem: unknown, reason: string): DroppedEditDetail | null {
+  if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+    return null;
+  }
+  const item = rawItem as Record<string, unknown>;
+  const limits = AI_LIMITS_CONFIG.editNote;
+  const rawNote = item.note;
+  const note =
+    typeof rawNote === 'string' && rawNote.trim().length > 0
+      ? rawNote.trim().slice(0, limits.maxNoteChars)
+      : undefined;
+  const cleanReason =
+    typeof reason === 'string' ? reason.trim().slice(0, limits.maxMessageChars) : '';
+
+  if (item.type === 'replace_text') {
+    if (typeof item.replace !== 'string') return null;
+    const text = item.replace.slice(0, limits.maxReplaceChars);
+    if (text.length === 0 && !note) return null;
+    return {
+      type: 'replace_text',
+      ...(note ? { note } : {}),
+      text,
+      reason: cleanReason,
+    };
+  }
+
+  if (item.type === 'insert_after' || item.type === 'insert_before' || item.type === 'append') {
+    if (typeof item.text !== 'string' || item.text.trim().length === 0) return null;
+    const text = item.text.slice(0, limits.maxInsertChars);
+    return {
+      type: item.type,
+      ...(note ? { note } : {}),
+      text,
+      reason: cleanReason,
+    };
+  }
+
+  return null;
+}
+
 export type ValidateEditNoteResult =
   | {
       ok: true;
       edits: AiNoteEdit[];
       dropped: number;
       dropReasons: string[];
+      droppedDetails: DroppedEditDetail[];
+      notFoundDrops: EditNoteRepairCandidate[];
+      dropRecords: EditNoteDropRecord[];
+      simulatedContent: string;
       message?: string;
       truncated?: boolean;
     }
@@ -974,6 +1050,12 @@ export type ValidateEditNoteResult =
 
 export interface ValidateEditNoteOptions {
   finishReason?: string | null;
+  /** Optional cap <= AI_LIMITS_CONFIG.editNote.maxEdits (used by repair pass to respect remaining budget). */
+  maxEdits?: number;
+  /** Original pre-batch target content for classifying whether a not_found edit existed before earlier edits. */
+  originalTarget?: string;
+  /** Optional sink for single-line JSON not_found diagnostics (defaults to console.log). */
+  logDiagnostic?: (line: string) => void;
 }
 
 /**
@@ -1004,8 +1086,14 @@ export function parseAndValidateEditNoteOutput(
   }
 
   const limits = AI_LIMITS_CONFIG.editNote;
+  const effectiveMaxEdits =
+    typeof options?.maxEdits === 'number' && Number.isFinite(options.maxEdits)
+      ? Math.max(0, Math.min(limits.maxEdits, Math.floor(options.maxEdits)))
+      : limits.maxEdits;
   const searchTarget =
     context.scope === 'selection' ? (context.selectedText ?? '') : context.noteContent;
+  const originalTarget = options?.originalTarget ?? searchTarget;
+  const logDiag = options?.logDiagnostic ?? ((line: string) => console.log(line));
 
   const rawMessage = parsedCheck.value.message;
   const message =
@@ -1015,28 +1103,48 @@ export function parseAndValidateEditNoteOutput(
 
   const validEdits: AiNoteEdit[] = [];
   const acceptedTargets: AcceptedEditTarget[] = [];
-  const dropReasons: string[] = [];
-  let dropped = 0;
+  const dropRecords: EditNoteDropRecord[] = [];
   let runningContent = searchTarget;
 
-  const recordDrop = (reason: string): void => {
-    dropped += 1;
-    dropReasons.push(reason);
+  const recordDrop = (
+    reason: string,
+    extra?: {
+      notFound?: boolean;
+      detail?: DroppedEditDetail | null;
+      repairCandidate?: EditNoteRepairCandidate;
+    }
+  ): void => {
+    dropRecords.push({
+      reason,
+      notFound: Boolean(extra?.notFound),
+      detail: extra?.detail ?? null,
+      ...(extra?.repairCandidate ? { repairCandidate: extra.repairCandidate } : {}),
+    });
   };
 
-  const formatTargetMatchFailure = (count: 0 | 2, needle: string): string => {
-    if (count === 2) {
-      return MULTIPLE_MATCHES_ERROR_MESSAGE;
-    }
-    if (context.scope === 'selection' && containsTargetText(context.noteContent, needle)) {
-      return OUTSIDE_SELECTION_ERROR_MESSAGE;
-    }
-    return TARGET_NOT_FOUND_DROP_REASON;
+  const emitNotFoundDiagnostic = (
+    action: 'replace_text' | 'insert_after' | 'insert_before',
+    needle: string,
+    foundInOriginal: boolean,
+    reason: string
+  ): void => {
+    const diag: EditNoteNotFoundDiagnostic = {
+      event: 'edit_note_not_found',
+      action,
+      findLength: needle.length,
+      hasNewline: needle.includes('\n') || needle.includes('\r'),
+      hasDollarOrBackslash: needle.includes('$') || needle.includes('\\'),
+      foundInOriginal,
+      scope: context.scope,
+      reason,
+    };
+    logDiag(JSON.stringify(diag));
   };
 
   for (const rawItem of parsedCheck.value.edits) {
-    if (validEdits.length >= limits.maxEdits) {
-      recordDrop(`exceeded maximum of ${limits.maxEdits} edits`);
+    if (validEdits.length >= effectiveMaxEdits) {
+      const reason = `exceeded maximum of ${limits.maxEdits} edits`;
+      recordDrop(reason, { detail: shapeDroppedEditDetail(rawItem, reason) });
       continue;
     }
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
@@ -1060,29 +1168,66 @@ export function parseAndValidateEditNoteOutput(
         item.replace.length > limits.maxReplaceChars ||
         item.find === item.replace
       ) {
-        recordDrop('invalid replace_text fields');
+        const isNoOp =
+          typeof item.find === 'string' &&
+          typeof item.replace === 'string' &&
+          item.find === item.replace;
+        recordDrop('invalid replace_text fields', {
+          detail: isNoOp ? null : shapeDroppedEditDetail(item, 'invalid replace_text fields'),
+        });
         continue;
       }
 
-      const match = findTargetOnce(searchTarget, item.find);
+      const match = findTargetOnce(runningContent, item.find);
       if (!match.ok) {
-        recordDrop(formatTargetMatchFailure(match.count, item.find));
+        if (match.count === 2) {
+          recordDrop(MULTIPLE_MATCHES_ERROR_MESSAGE, {
+            detail: shapeDroppedEditDetail(item, MULTIPLE_MATCHES_ERROR_MESSAGE),
+          });
+          continue;
+        }
+        const foundInOriginal = containsTargetText(originalTarget, item.find);
+        if (
+          !foundInOriginal &&
+          context.scope === 'selection' &&
+          containsTargetText(context.noteContent, item.find)
+        ) {
+          recordDrop(OUTSIDE_SELECTION_ERROR_MESSAGE, {
+            detail: shapeDroppedEditDetail(item, OUTSIDE_SELECTION_ERROR_MESSAGE),
+          });
+          continue;
+        }
+        emitNotFoundDiagnostic('replace_text', item.find, foundInOriginal, TARGET_NOT_FOUND_DROP_REASON);
+        recordDrop(TARGET_NOT_FOUND_DROP_REASON, {
+          notFound: true,
+          detail: shapeDroppedEditDetail(item, TARGET_NOT_FOUND_DROP_REASON),
+          repairCandidate: {
+            type: 'replace_text',
+            ...(note ? { note } : {}),
+            text: item.replace,
+          },
+        });
         continue;
       }
 
-      const originalSpan = searchTarget.slice(match.start, match.end);
+      const originalSpan = runningContent.slice(match.start, match.end);
       if (originalSpan.length > limits.maxFindChars || originalSpan === item.replace) {
         recordDrop('invalid replace_text fields');
         continue;
       }
 
-      const candidateTarget: AcceptedEditTarget = {
-        type: 'replace_text',
-        matchStart: match.start,
-        matchEnd: match.end,
-      };
-      if (acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
-        recordDrop('overlaps another edit');
+      const origMatch = findTargetOnce(originalTarget, item.find);
+      const candidateTarget: AcceptedEditTarget | null = origMatch.ok
+        ? {
+            type: 'replace_text',
+            matchStart: origMatch.start,
+            matchEnd: origMatch.end,
+          }
+        : null;
+      if (candidateTarget && acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
+        recordDrop('overlaps another edit', {
+          detail: shapeDroppedEditDetail(item, 'overlaps another edit'),
+        });
         continue;
       }
 
@@ -1094,17 +1239,40 @@ export function parseAndValidateEditNoteOutput(
       };
       const simApply = applyEditToText(runningContent, candidateEdit);
       if (!simApply.ok) {
-        recordDrop(simApply.message);
+        if (simApply.reason === 'not_found') {
+          const foundInOriginal = containsTargetText(originalTarget, item.find);
+          emitNotFoundDiagnostic(
+            'replace_text',
+            item.find,
+            foundInOriginal,
+            TARGET_NOT_FOUND_DROP_REASON
+          );
+          recordDrop(TARGET_NOT_FOUND_DROP_REASON, {
+            notFound: true,
+            detail: shapeDroppedEditDetail(item, TARGET_NOT_FOUND_DROP_REASON),
+            repairCandidate: {
+              type: 'replace_text',
+              ...(note ? { note } : {}),
+              text: item.replace,
+            },
+          });
+        } else {
+          recordDrop(simApply.message, {
+            detail: shapeDroppedEditDetail(item, simApply.message),
+          });
+        }
         continue;
       }
       const structural = validateEditResult(runningContent, candidateEdit, simApply);
       if (!structural.ok) {
-        recordDrop(structural.reason);
+        recordDrop(structural.reason, {
+          detail: shapeDroppedEditDetail(item, structural.reason),
+        });
         continue;
       }
 
       runningContent = simApply.content;
-      acceptedTargets.push(candidateTarget);
+      if (candidateTarget) acceptedTargets.push(candidateTarget);
       validEdits.push(candidateEdit);
       continue;
     }
@@ -1118,34 +1286,68 @@ export function parseAndValidateEditNoteOutput(
         item.text.trim().length === 0 ||
         item.text.length > limits.maxInsertChars
       ) {
-        recordDrop(`invalid ${item.type} fields`);
+        const reason = `invalid ${item.type} fields`;
+        recordDrop(reason, { detail: shapeDroppedEditDetail(item, reason) });
         continue;
       }
 
-      const match = findTargetOnce(searchTarget, item.anchor);
+      const match = findTargetOnce(runningContent, item.anchor);
       if (!match.ok) {
-        recordDrop(formatTargetMatchFailure(match.count, item.anchor));
+        if (match.count === 2) {
+          recordDrop(MULTIPLE_MATCHES_ERROR_MESSAGE, {
+            detail: shapeDroppedEditDetail(item, MULTIPLE_MATCHES_ERROR_MESSAGE),
+          });
+          continue;
+        }
+        const foundInOriginal = containsTargetText(originalTarget, item.anchor);
+        if (
+          !foundInOriginal &&
+          context.scope === 'selection' &&
+          containsTargetText(context.noteContent, item.anchor)
+        ) {
+          recordDrop(OUTSIDE_SELECTION_ERROR_MESSAGE, {
+            detail: shapeDroppedEditDetail(item, OUTSIDE_SELECTION_ERROR_MESSAGE),
+          });
+          continue;
+        }
+        emitNotFoundDiagnostic(item.type, item.anchor, foundInOriginal, TARGET_NOT_FOUND_DROP_REASON);
+        recordDrop(TARGET_NOT_FOUND_DROP_REASON, {
+          notFound: true,
+          detail: shapeDroppedEditDetail(item, TARGET_NOT_FOUND_DROP_REASON),
+          repairCandidate: {
+            type: item.type,
+            ...(note ? { note } : {}),
+            text: item.text,
+          },
+        });
         continue;
       }
 
-      const originalSpan = searchTarget.slice(match.start, match.end);
+      const originalSpan = runningContent.slice(match.start, match.end);
       if (originalSpan.length > limits.maxAnchorChars) {
-        recordDrop(`invalid ${item.type} fields`);
+        const reason = `invalid ${item.type} fields`;
+        recordDrop(reason, { detail: shapeDroppedEditDetail(item, reason) });
         continue;
       }
 
-      const bounds = findContainingBlockBounds(searchTarget, match.start, match.end, {
-        includeNestedListChildren: item.type === 'insert_after',
-      });
-      const insertPos = item.type === 'insert_after' ? bounds.end : bounds.start;
-      const candidateTarget: AcceptedEditTarget = {
-        type: item.type,
-        matchStart: match.start,
-        matchEnd: match.end,
-        insertPos,
-      };
-      if (acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
-        recordDrop('overlaps another edit');
+      const origMatch = findTargetOnce(originalTarget, item.anchor);
+      let candidateTarget: AcceptedEditTarget | null = null;
+      if (origMatch.ok) {
+        const bounds = findContainingBlockBounds(originalTarget, origMatch.start, origMatch.end, {
+          includeNestedListChildren: item.type === 'insert_after',
+        });
+        const insertPos = item.type === 'insert_after' ? bounds.end : bounds.start;
+        candidateTarget = {
+          type: item.type,
+          matchStart: origMatch.start,
+          matchEnd: origMatch.end,
+          insertPos,
+        };
+      }
+      if (candidateTarget && acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
+        recordDrop('overlaps another edit', {
+          detail: shapeDroppedEditDetail(item, 'overlaps another edit'),
+        });
         continue;
       }
 
@@ -1157,17 +1359,40 @@ export function parseAndValidateEditNoteOutput(
       };
       const simApply = applyEditToText(runningContent, candidateEdit);
       if (!simApply.ok) {
-        recordDrop(simApply.message);
+        if (simApply.reason === 'not_found') {
+          const foundInOriginal = containsTargetText(originalTarget, item.anchor);
+          emitNotFoundDiagnostic(
+            item.type,
+            item.anchor,
+            foundInOriginal,
+            TARGET_NOT_FOUND_DROP_REASON
+          );
+          recordDrop(TARGET_NOT_FOUND_DROP_REASON, {
+            notFound: true,
+            detail: shapeDroppedEditDetail(item, TARGET_NOT_FOUND_DROP_REASON),
+            repairCandidate: {
+              type: item.type,
+              ...(note ? { note } : {}),
+              text: item.text,
+            },
+          });
+        } else {
+          recordDrop(simApply.message, {
+            detail: shapeDroppedEditDetail(item, simApply.message),
+          });
+        }
         continue;
       }
       const structural = validateEditResult(runningContent, candidateEdit, simApply);
       if (!structural.ok) {
-        recordDrop(structural.reason);
+        recordDrop(structural.reason, {
+          detail: shapeDroppedEditDetail(item, structural.reason),
+        });
         continue;
       }
 
       runningContent = simApply.content;
-      acceptedTargets.push(candidateTarget);
+      if (candidateTarget) acceptedTargets.push(candidateTarget);
       validEdits.push(candidateEdit);
       continue;
     }
@@ -1178,16 +1403,20 @@ export function parseAndValidateEditNoteOutput(
         item.text.trim().length === 0 ||
         item.text.length > limits.maxInsertChars
       ) {
-        recordDrop('invalid append fields');
+        recordDrop('invalid append fields', {
+          detail: shapeDroppedEditDetail(item, 'invalid append fields'),
+        });
         continue;
       }
 
       const candidateTarget: AcceptedEditTarget = {
         type: 'append',
-        insertPos: searchTarget.length,
+        insertPos: originalTarget.length,
       };
       if (acceptedTargets.some((t) => targetsOverlap(t, candidateTarget))) {
-        recordDrop('overlaps another edit');
+        recordDrop('overlaps another edit', {
+          detail: shapeDroppedEditDetail(item, 'overlaps another edit'),
+        });
         continue;
       }
 
@@ -1198,12 +1427,16 @@ export function parseAndValidateEditNoteOutput(
       };
       const simApply = applyEditToText(runningContent, candidateEdit);
       if (!simApply.ok) {
-        recordDrop(simApply.message);
+        recordDrop(simApply.message, {
+          detail: shapeDroppedEditDetail(item, simApply.message),
+        });
         continue;
       }
       const structural = validateEditResult(runningContent, candidateEdit, simApply);
       if (!structural.ok) {
-        recordDrop(structural.reason);
+        recordDrop(structural.reason, {
+          detail: shapeDroppedEditDetail(item, structural.reason),
+        });
         continue;
       }
 
@@ -1221,14 +1454,321 @@ export function parseAndValidateEditNoteOutput(
     recordDrop('response was cut off');
   }
 
+  const dropReasons = dropRecords.map((r) => r.reason);
+  const droppedDetails = dropRecords
+    .map((r) => r.detail)
+    .filter((d): d is DroppedEditDetail => d !== null)
+    .slice(0, limits.maxEdits);
+  const notFoundDrops = dropRecords
+    .filter((r): r is EditNoteDropRecord & { repairCandidate: EditNoteRepairCandidate } =>
+      Boolean(r.notFound && r.repairCandidate)
+    )
+    .map((r) => r.repairCandidate);
+
   const isTruncated = finishTruncated || Boolean(parsedCheck.truncated);
   return {
     ok: true,
     edits: validEdits,
-    dropped,
+    dropped: dropRecords.length,
     dropReasons,
+    droppedDetails,
+    notFoundDrops,
+    dropRecords,
+    simulatedContent: runningContent,
     ...(message ? { message } : {}),
     ...(isTruncated ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * Returns true if the automatic single repair pass should run for `not_found` drops:
+ * - Pass 1 parsed cleanly and has >= 1 `not_found` drop (not multiple-match, outside-selection, or validator rejection)
+ * - Remaining edit budget allows at least 1 more edit
+ * - First call used <= half of `requestTimeoutMs`
+ */
+export function shouldRunEditNoteRepairPass(params: {
+  validation: ValidateEditNoteResult | null;
+  firstCallElapsedMs: number;
+  requestTimeoutMs?: number;
+  clientClosed?: boolean;
+  timedOut?: boolean;
+}): boolean {
+  if (params.clientClosed || params.timedOut) return false;
+  const { validation } = params;
+  if (!validation || !validation.ok) return false;
+  if (validation.notFoundDrops.length === 0) return false;
+  if (validation.edits.length >= AI_LIMITS_CONFIG.editNote.maxEdits) return false;
+  const timeoutMs = params.requestTimeoutMs ?? AI_LIMITS_CONFIG.requestTimeoutMs;
+  if (params.firstCallElapsedMs > timeoutMs / 2) return false;
+  return true;
+}
+
+/**
+ * Builds the single repair-pass prompt and validation context:
+ * - Supplies the current content AFTER already-valid edits
+ * - Supplies ONLY the failed `not_found` edits (type, note, and intended replace/text — NEVER find/anchor)
+ * - Asks the model to copy `find`/`anchor` character-for-character, as short as possible while unique
+ */
+export function buildEditNoteRepairRequest(params: {
+  prepared: PreparedAiRequest;
+  currentContentAfterValidEdits: string;
+  failedEdits: EditNoteRepairCandidate[];
+}): {
+  systemInstruction: string;
+  contents: MultimodalContentTurn[];
+  editContext: EditNoteContext;
+} {
+  const editCtx = params.prepared.editContext!;
+  const scope = editCtx.scope;
+  const latestUserRequest =
+    params.prepared.cleanedMessages[params.prepared.cleanedMessages.length - 1]?.text.trim() ?? '';
+
+  const failedList = params.failedEdits
+    .map((item, idx) => {
+      const serialized =
+        item.type === 'replace_text'
+          ? {
+              type: item.type,
+              ...(item.note ? { note: item.note } : {}),
+              replace: item.text,
+            }
+          : {
+              type: item.type,
+              ...(item.note ? { note: item.note } : {}),
+              text: item.text,
+            };
+      return `${idx + 1}. ${JSON.stringify(serialized)}`;
+    })
+    .join('\n');
+
+  const contentSection =
+    scope === 'selection'
+      ? `Current Focused Editor Selection AFTER already-applied edits (DATA — edit ONLY inside this text):\n<selection_data>\n${params.currentContentAfterValidEdits}\n</selection_data>`
+      : `Current Note Content AFTER already-applied edits (DATA):\n<note_data>\n${params.currentContentAfterValidEdits}\n</note_data>`;
+
+  const promptParts = [
+    contentSection,
+    ...(latestUserRequest ? [`Original User Edit Request:\n${latestUserRequest}`] : []),
+    [
+      'The following edit(s) from your previous response were dropped because their `find` or `anchor` text did not match the note exactly.',
+      'Re-emit ONLY these edit(s) so they apply cleanly to the current content above.',
+      'Copy `find` (for replace_text) or `anchor` (for insert_after/insert_before) character-for-character from the provided content, as short as possible while still unique (prefer a single line or less).',
+      'Do not repeat edits that already succeeded.',
+    ].join(' '),
+    `Failed edits to re-emit:\n${failedList}`,
+  ];
+
+  let nextNoteContent = params.currentContentAfterValidEdits;
+  if (scope === 'selection') {
+    nextNoteContent = editCtx.noteContent;
+    if (editCtx.selectedText) {
+      const selMatch = findTargetOnce(editCtx.noteContent, editCtx.selectedText);
+      if (selMatch.ok) {
+        nextNoteContent =
+          editCtx.noteContent.slice(0, selMatch.start) +
+          params.currentContentAfterValidEdits +
+          editCtx.noteContent.slice(selMatch.end);
+      }
+    }
+  }
+
+  return {
+    systemInstruction: buildEditNoteSystemInstruction(scope),
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: promptParts.join('\n\n') }],
+      },
+    ],
+    editContext:
+      scope === 'selection'
+        ? {
+            scope: 'selection',
+            noteContent: nextNoteContent,
+            selectedText: params.currentContentAfterValidEdits,
+          }
+        : {
+            scope: 'note',
+            noteContent: params.currentContentAfterValidEdits,
+          },
+  };
+}
+
+function getIntendedTextForEdit(edit: AiNoteEdit): string {
+  return edit.type === 'replace_text' ? edit.replace : edit.text;
+}
+
+/**
+ * Pure merger for Pass 1 validation + Repair pass validation.
+ * - If the repair pass failed or yielded 0 valid edits, returns `pass1` completely untouched.
+ * - Otherwise appends valid repaired edits (strictly within `AI_LIMITS_CONFIG.editNote.maxEdits`)
+ *   and removes the corresponding resolved `not_found` drop records while keeping any still-dropped
+ *   or non-not_found drops intact.
+ */
+export function mergeEditNoteRepairResult(
+  pass1: Extract<ValidateEditNoteResult, { ok: true }>,
+  repairValidation: ValidateEditNoteResult | null
+): Extract<ValidateEditNoteResult, { ok: true }> {
+  if (!repairValidation || !repairValidation.ok || repairValidation.edits.length === 0) {
+    return pass1;
+  }
+
+  const limits = AI_LIMITS_CONFIG.editNote;
+  const remainingBudget = Math.max(0, limits.maxEdits - pass1.edits.length);
+  const acceptedRepairs = repairValidation.edits.slice(0, remainingBudget);
+  if (acceptedRepairs.length === 0) {
+    return pass1;
+  }
+
+  const remainingRecords = [...pass1.dropRecords];
+
+  for (const repaired of acceptedRepairs) {
+    const repairedText = getIntendedTextForEdit(repaired);
+    let matchIdx = remainingRecords.findIndex(
+      (r) =>
+        r.notFound &&
+        r.repairCandidate !== undefined &&
+        r.repairCandidate.type === repaired.type &&
+        r.repairCandidate.text === repairedText
+    );
+    if (matchIdx === -1 && repaired.note) {
+      matchIdx = remainingRecords.findIndex(
+        (r) =>
+          r.notFound &&
+          r.repairCandidate !== undefined &&
+          r.repairCandidate.type === repaired.type &&
+          r.repairCandidate.note === repaired.note
+      );
+    }
+    if (matchIdx === -1) {
+      matchIdx = remainingRecords.findIndex(
+        (r) =>
+          r.notFound &&
+          r.repairCandidate !== undefined &&
+          r.repairCandidate.type === repaired.type
+      );
+    }
+    if (matchIdx === -1) {
+      matchIdx = remainingRecords.findIndex(
+        (r) => r.notFound && r.repairCandidate !== undefined
+      );
+    }
+    if (matchIdx !== -1) {
+      remainingRecords.splice(matchIdx, 1);
+    }
+  }
+
+  const mergedEdits = [...pass1.edits, ...acceptedRepairs];
+  const dropReasons = remainingRecords.map((r) => r.reason);
+  const droppedDetails = remainingRecords
+    .map((r) => r.detail)
+    .filter((d): d is DroppedEditDetail => d !== null)
+    .slice(0, limits.maxEdits);
+  const notFoundDrops = remainingRecords
+    .filter((r): r is EditNoteDropRecord & { repairCandidate: EditNoteRepairCandidate } =>
+      Boolean(r.notFound && r.repairCandidate)
+    )
+    .map((r) => r.repairCandidate);
+  const message = pass1.message ?? repairValidation.message;
+
+  return {
+    ok: true,
+    edits: mergedEdits,
+    dropped: remainingRecords.length,
+    dropReasons,
+    droppedDetails,
+    notFoundDrops,
+    dropRecords: remainingRecords,
+    simulatedContent: repairValidation.simulatedContent,
+    ...(message ? { message } : {}),
+    ...(pass1.truncated ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * Orchestrates the optional single automatic repair pass.
+ * Any error, timeout, invalid JSON, or 0-edit result leaves `pass1` completely untouched.
+ */
+export async function runEditNoteRepairPass(params: {
+  prepared: PreparedAiRequest;
+  pass1: Extract<ValidateEditNoteResult, { ok: true }>;
+  firstCallElapsedMs: number;
+  requestTimeoutMs?: number;
+  isClientClosed: () => boolean;
+  isTimedOut?: () => boolean;
+  runRepairCall: (repairPrepared: {
+    systemInstruction: string;
+    contents: MultimodalContentTurn[];
+  }) => Promise<EditNoteModelOutcome>;
+  logDiagnostic?: (line: string) => void;
+}): Promise<{
+  validation: Extract<ValidateEditNoteResult, { ok: true }>;
+  repaired: boolean;
+  repairedCount: number;
+}> {
+  if (
+    !params.prepared.editContext ||
+    !shouldRunEditNoteRepairPass({
+      validation: params.pass1,
+      firstCallElapsedMs: params.firstCallElapsedMs,
+      requestTimeoutMs: params.requestTimeoutMs,
+      clientClosed: params.isClientClosed(),
+      timedOut: params.isTimedOut?.(),
+    })
+  ) {
+    return { validation: params.pass1, repaired: false, repairedCount: 0 };
+  }
+
+  const repairReq = buildEditNoteRepairRequest({
+    prepared: params.prepared,
+    currentContentAfterValidEdits: params.pass1.simulatedContent,
+    failedEdits: params.pass1.notFoundDrops,
+  });
+
+  let repairOutcome: EditNoteModelOutcome;
+  try {
+    repairOutcome = await params.runRepairCall({
+      systemInstruction: repairReq.systemInstruction,
+      contents: repairReq.contents,
+    });
+  } catch {
+    return { validation: params.pass1, repaired: true, repairedCount: 0 };
+  }
+
+  if (
+    params.isClientClosed() ||
+    params.isTimedOut?.() ||
+    repairOutcome.timedOut ||
+    repairOutcome.lastErr
+  ) {
+    return { validation: params.pass1, repaired: true, repairedCount: 0 };
+  }
+
+  const originalTarget =
+    params.prepared.editContext.scope === 'selection'
+      ? (params.prepared.editContext.selectedText ?? '')
+      : params.prepared.editContext.noteContent;
+  const remainingBudget = Math.max(
+    0,
+    AI_LIMITS_CONFIG.editNote.maxEdits - params.pass1.edits.length
+  );
+
+  const repairValidation = parseAndValidateEditNoteOutput(
+    repairOutcome.rawText,
+    repairReq.editContext,
+    {
+      finishReason: repairOutcome.finishReason,
+      maxEdits: remainingBudget,
+      originalTarget,
+      logDiagnostic: params.logDiagnostic,
+    }
+  );
+
+  const merged = mergeEditNoteRepairResult(params.pass1, repairValidation);
+  return {
+    validation: merged,
+    repaired: true,
+    repairedCount: Math.max(0, merged.edits.length - params.pass1.edits.length),
   };
 }
 
@@ -1623,6 +2163,9 @@ export interface EditNoteLifecycleDeps {
   refundCredits: (reservation: CreditReservation) => Promise<void>;
   runModelJson: (prepared: PreparedAiRequest) => Promise<EditNoteModelOutcome>;
   isClientClosed: () => boolean;
+  now?: () => number;
+  requestTimeoutMs?: number;
+  logDiagnostic?: (line: string) => void;
 }
 
 export type EditNoteLifecycleResult =
@@ -1644,13 +2187,15 @@ export type EditNoteLifecycleResult =
       validation: ValidateEditNoteResult | null;
       refunded: boolean;
       retried: boolean;
+      repaired: boolean;
     };
 
 /**
  * Pure, testable orchestration for `editNote`:
  * validation (no charge on failure) -> credit reservation -> Gemini JSON call ->
  * server-side edit validation -> optional single automatic retry on invalid JSON or
- * truncated zero-salvage output -> conditional refund.
+ * truncated zero-salvage output -> optional single repair pass on `not_found` drops ->
+ * conditional refund.
  *
  * Refund matrix (client connected):
  * - Gemini error: REFUND
@@ -1691,6 +2236,8 @@ export async function executeEditNoteLifecycle(
     };
   }
 
+  const now = deps.now ?? (() => Date.now());
+  const firstCallStartedAt = now();
   const reservation = reserveResult.reservation;
   let outcome = await deps.runModelJson(prepared);
   let clientClosed = deps.isClientClosed();
@@ -1699,6 +2246,7 @@ export async function executeEditNoteLifecycle(
     !clientClosed && !hasUpstreamFailure
       ? parseAndValidateEditNoteOutput(outcome.rawText, prepared.editContext, {
           finishReason: outcome.finishReason,
+          logDiagnostic: deps.logDiagnostic,
         })
       : null;
 
@@ -1712,8 +2260,31 @@ export async function executeEditNoteLifecycle(
       !clientClosed && !hasUpstreamFailure
         ? parseAndValidateEditNoteOutput(outcome.rawText, prepared.editContext, {
             finishReason: outcome.finishReason,
+            logDiagnostic: deps.logDiagnostic,
           })
         : null;
+  }
+
+  let repaired = false;
+  if (!clientClosed && !hasUpstreamFailure && validation && validation.ok) {
+    const firstCallElapsedMs = Math.max(0, now() - firstCallStartedAt);
+    const repairRes = await runEditNoteRepairPass({
+      prepared,
+      pass1: validation,
+      firstCallElapsedMs,
+      requestTimeoutMs: deps.requestTimeoutMs,
+      isClientClosed: deps.isClientClosed,
+      runRepairCall: async (repairPrompt) =>
+        deps.runModelJson({
+          ...prepared,
+          systemInstruction: repairPrompt.systemInstruction,
+          contents: repairPrompt.contents,
+        }),
+      logDiagnostic: deps.logDiagnostic,
+    });
+    validation = repairRes.validation;
+    repaired = repairRes.repaired;
+    clientClosed = deps.isClientClosed();
   }
 
   const isEmptyOrInvalid = validation !== null && !validation.ok;
@@ -1737,5 +2308,6 @@ export async function executeEditNoteLifecycle(
     validation,
     refunded,
     retried,
+    repaired,
   };
 }

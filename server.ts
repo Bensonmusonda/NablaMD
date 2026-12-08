@@ -10,9 +10,12 @@ import { getPlanLimits } from './shared/plans.ts';
 import { AI_LIMITS_CONFIG } from './server/aiLimits.ts';
 import {
   type AiChatRequestBody,
+  type EditNoteModelOutcome,
   isTruncatedFinishReason,
+  type MultimodalContentTurn,
   parseAndValidateEditNoteOutput,
   prepareAiChatRequest,
+  runEditNoteRepairPass,
   shouldRetryEditNoteAttempt,
   type ValidateEditNoteResult,
 } from './server/aiChatLogic.ts';
@@ -1498,19 +1501,27 @@ async function startServer() {
         let finishReason: string | null = null;
         let validation: ValidateEditNoteResult | null = null;
         let retried = false;
+        let repaired = false;
+        let repairedCount = 0;
 
-        const runSingleEditNoteCall = async (): Promise<void> => {
-          rawJsonText = '';
-          finishReason = null;
-          lastErr = null;
-          for (let attempt = 1; attempt <= AI_LIMITS_CONFIG.maxRetryAttempts; attempt += 1) {
+        const invokeEditNoteModel = async (
+          callContents: MultimodalContentTurn[],
+          callSystemInstruction: string,
+          allowTransientRetries: boolean
+        ): Promise<EditNoteModelOutcome> => {
+          let callRawText = '';
+          let callFinishReason: string | null = null;
+          let callErr: unknown = null;
+          const maxAttempts = allowTransientRetries ? AI_LIMITS_CONFIG.maxRetryAttempts : 1;
+
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
             if (clientClosed || timedOut) break;
             try {
               const response = await ai.models.generateContent({
                 model: AI_LIMITS_CONFIG.modelId,
-                contents,
+                contents: callContents,
                 config: {
-                  systemInstruction,
+                  systemInstruction: callSystemInstruction,
                   maxOutputTokens: AI_LIMITS_CONFIG.editNote.maxOutputTokens,
                   thinkingConfig: {
                     thinkingLevel,
@@ -1522,26 +1533,35 @@ async function startServer() {
               });
 
               if (response.usageMetadata) {
+                const um = response.usageMetadata;
                 usageMeta = {
-                  promptTokenCount: response.usageMetadata.promptTokenCount,
-                  candidatesTokenCount: response.usageMetadata.candidatesTokenCount,
-                  thoughtsTokenCount: response.usageMetadata.thoughtsTokenCount,
-                  totalTokenCount: response.usageMetadata.totalTokenCount,
+                  promptTokenCount:
+                    (usageMeta?.promptTokenCount ?? 0) + (um.promptTokenCount ?? 0) ||
+                    um.promptTokenCount,
+                  candidatesTokenCount:
+                    (usageMeta?.candidatesTokenCount ?? 0) + (um.candidatesTokenCount ?? 0) ||
+                    um.candidatesTokenCount,
+                  thoughtsTokenCount:
+                    (usageMeta?.thoughtsTokenCount ?? 0) + (um.thoughtsTokenCount ?? 0) ||
+                    um.thoughtsTokenCount,
+                  totalTokenCount:
+                    (usageMeta?.totalTokenCount ?? 0) + (um.totalTokenCount ?? 0) ||
+                    um.totalTokenCount,
                 };
               }
               const rawFinishReason = response.candidates?.[0]?.finishReason;
-              finishReason = typeof rawFinishReason === 'string' ? rawFinishReason : null;
-              rawJsonText = typeof response.text === 'string' ? response.text : '';
-              lastErr = null;
+              callFinishReason = typeof rawFinishReason === 'string' ? rawFinishReason : null;
+              callRawText = typeof response.text === 'string' ? response.text : '';
+              callErr = null;
               break;
             } catch (err) {
               if (clientClosed) break;
-              lastErr = timedOut
+              callErr = timedOut
                 ? Object.assign(new Error('AI_REQUEST_TIMEOUT'), { name: 'TimeoutError' })
                 : err;
               if (timedOut) break;
               const info = extractUpstreamError(err);
-              const canRetry = info.retryable && attempt < AI_LIMITS_CONFIG.maxRetryAttempts;
+              const canRetry = allowTransientRetries && info.retryable && attempt < maxAttempts;
               if (canRetry) {
                 const delayMs =
                   attempt === 1
@@ -1549,7 +1569,7 @@ async function startServer() {
                     : AI_LIMITS_CONFIG.retryBackoffMs[1];
                 sendEvent({
                   type: 'status',
-                  message: `High demand — retrying (${attempt + 1}/${AI_LIMITS_CONFIG.maxRetryAttempts})…`,
+                  message: `High demand — retrying (${attempt + 1}/${maxAttempts})…`,
                 });
                 try {
                   await sleepWithAbort(delayMs, abortController.signal);
@@ -1561,11 +1581,23 @@ async function startServer() {
               break;
             }
           }
+
+          return {
+            rawText: callRawText,
+            finishReason: callFinishReason,
+            timedOut,
+            lastErr: callErr,
+          };
         };
 
-        await runSingleEditNoteCall();
+        const firstCallStartedAt = Date.now();
+        const firstOutcome = await invokeEditNoteModel(contents, systemInstruction, true);
+        rawJsonText = firstOutcome.rawText;
+        finishReason = firstOutcome.finishReason ?? null;
+        lastErr = firstOutcome.lastErr;
 
-        let hasUpstreamFailure = Boolean(lastErr) || timedOut;
+        let pass1TimedOut = timedOut;
+        let hasUpstreamFailure = Boolean(lastErr) || pass1TimedOut;
         validation =
           !clientClosed && !hasUpstreamFailure
             ? parseAndValidateEditNoteOutput(rawJsonText, prepared.editContext, {
@@ -1578,9 +1610,9 @@ async function startServer() {
         // and before the request timeout.
         if (
           !clientClosed &&
-          !timedOut &&
+          !pass1TimedOut &&
           shouldRetryEditNoteAttempt(
-            { rawText: rawJsonText, timedOut, lastErr, finishReason },
+            { rawText: rawJsonText, timedOut: pass1TimedOut, lastErr, finishReason },
             validation
           )
         ) {
@@ -1589,14 +1621,47 @@ async function startServer() {
             type: 'status',
             message: 'Retrying edit generation…',
           });
-          await runSingleEditNoteCall();
-          hasUpstreamFailure = Boolean(lastErr) || timedOut;
+          const retryOutcome = await invokeEditNoteModel(contents, systemInstruction, true);
+          rawJsonText = retryOutcome.rawText;
+          finishReason = retryOutcome.finishReason ?? null;
+          lastErr = retryOutcome.lastErr;
+          pass1TimedOut = timedOut;
+          hasUpstreamFailure = Boolean(lastErr) || pass1TimedOut;
           validation =
             !clientClosed && !hasUpstreamFailure
               ? parseAndValidateEditNoteOutput(rawJsonText, prepared.editContext, {
                   finishReason,
                 })
               : null;
+        }
+
+        // One automatic repair pass (same credit reservation, no extra charge) for `not_found`
+        // drops when first call used <= half of requestTimeoutMs. Any failure in the repair
+        // call leaves Pass 1's result completely untouched (never turns a success into an error).
+        if (!clientClosed && !hasUpstreamFailure && validation && validation.ok) {
+          const firstCallElapsedMs = Math.max(0, Date.now() - firstCallStartedAt);
+          const repairRes = await runEditNoteRepairPass({
+            prepared,
+            pass1: validation,
+            firstCallElapsedMs,
+            requestTimeoutMs: AI_LIMITS_CONFIG.requestTimeoutMs,
+            isClientClosed: () => clientClosed,
+            isTimedOut: () => timedOut,
+            runRepairCall: async (repairPrompt) => {
+              sendEvent({
+                type: 'status',
+                message: 'Refining edit targets…',
+              });
+              return invokeEditNoteModel(
+                repairPrompt.contents,
+                repairPrompt.systemInstruction,
+                false
+              );
+            },
+          });
+          validation = repairRes.validation;
+          repaired = repairRes.repaired;
+          repairedCount = repairRes.repairedCount;
         }
 
         const isEmpty = validation !== null && !validation.ok && validation.reason === 'empty';
@@ -1625,7 +1690,7 @@ async function startServer() {
 
         const logStatus = clientClosed
           ? 'client_disconnected'
-          : timedOut
+          : pass1TimedOut
             ? 'timeout'
             : lastErr
               ? 'error'
@@ -1649,6 +1714,8 @@ async function startServer() {
             cost,
             refunded,
             retried,
+            repaired,
+            repairedCount,
             finishReason,
             truncated,
             validEdits: validation && validation.ok ? validation.edits.length : 0,
@@ -1672,7 +1739,7 @@ async function startServer() {
             ? Math.min(reservation.creditsLimit, reservation.remaining + reservation.cost)
             : reservation.remaining;
 
-          if (timedOut) {
+          if (pass1TimedOut) {
             sendEvent({
               type: 'error',
               status: 504,
@@ -1704,6 +1771,9 @@ async function startServer() {
               dropped: validation.dropped,
               ...(validation.dropReasons.length > 0
                 ? { dropReasons: validation.dropReasons }
+                : {}),
+              ...(validation.droppedDetails.length > 0
+                ? { droppedDetails: validation.droppedDetails }
                 : {}),
               ...(validation.message ? { message: validation.message } : {}),
               refunded,

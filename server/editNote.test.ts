@@ -3,19 +3,25 @@ import test from 'node:test';
 import { ThinkingLevel } from '@google/genai';
 import {
   ALLOWED_AI_ACTIONS,
+  buildEditNoteRepairRequest,
   buildEditNoteSystemInstruction,
   EDIT_NOTE_RESPONSE_SCHEMA,
   executeEditNoteLifecycle,
   isTruncatedFinishReason,
+  mergeEditNoteRepairResult,
   parseAndValidateEditNoteOutput,
   parseEditNoteJson,
   parseWhitelistedAction,
   prepareAiChatRequest,
   repairInvalidJsonBackslashes,
   resolveEditNoteThinkingLevel,
+  runEditNoteRepairPass,
+  shapeDroppedEditDetail,
   shouldRetryEditNoteAttempt,
+  shouldRunEditNoteRepairPass,
   type AiChatRequestBody,
   type EditNoteModelOutcome,
+  type EditNoteNotFoundDiagnostic,
 } from './aiChatLogic.ts';
 import { AI_LIMITS_CONFIG } from './aiLimits.ts';
 import type { CreditReservation, ReserveCreditsResult } from './aiQuota.ts';
@@ -2337,6 +2343,473 @@ test('decideRollbackAction: handles unchanged content, changed content, missing 
     'direct'
   );
 });
+
+// ============================================================================
+// Skipped-edit diagnostics, automatic repair pass, dropped-details shaping & prompt tightening
+// ============================================================================
+
+test('buildEditNoteSystemInstruction includes strict find-copying and non-overlapping prompt rules', () => {
+  const sys = buildEditNoteSystemInstruction('note');
+  assert.ok(
+    sys.includes(
+      '`find` must be copied exactly from the note, character for character, including LaTeX delimiters and backslashes. Use the shortest span that is unique (one line or less, never across paragraphs). Do not quote text that another edit in this response changes; combine them into one edit instead.'
+    )
+  );
+});
+
+test('parseAndValidateEditNoteOutput diagnostics: classifies overlapping earlier edit (foundInOriginal=true) vs missing text without logging note or find', () => {
+  const secretNote = [
+    '# Physics SECRET_NOTE_TOKEN',
+    '',
+    'Force equals mass times acceleration in classical mechanics.',
+    '',
+    'Energy is $E = mc^2$.',
+  ].join('\n');
+
+  const rawOutput = JSON.stringify({
+    edits: [
+      // Edit 1 succeeds and changes "mass times acceleration" -> "$m a$"
+      {
+        type: 'replace_text',
+        find: 'mass times acceleration',
+        replace: '$m a$',
+        note: 'Use symbolic notation',
+      },
+      // Edit 2 overlaps Edit 1: its find WAS in the original note, only lost because Edit 1 changed that region
+      {
+        type: 'replace_text',
+        find: 'acceleration in classical mechanics',
+        replace: 'acceleration in Newtonian mechanics',
+        note: 'Clarify mechanics scope',
+      },
+      // Edit 3 genuinely not found, multiline + LaTeX delimiters/backslash
+      {
+        type: 'insert_after',
+        anchor: 'SECRET_MISSING_LINE_1\n$\\lambda = 0$',
+        text: 'Extra explanation.',
+        note: 'Add note after equation',
+      },
+    ],
+  });
+
+  const diagLines: string[] = [];
+  const validated = parseAndValidateEditNoteOutput(rawOutput, {
+    scope: 'note',
+    noteContent: secretNote,
+  }, {
+    logDiagnostic: (line) => diagLines.push(line),
+  });
+
+  assert.equal(validated.ok, true);
+  if (!validated.ok) return;
+
+  assert.equal(validated.edits.length, 1);
+  assert.equal(validated.dropped, 2);
+  assert.equal(validated.notFoundDrops.length, 2);
+  assert.equal(diagLines.length, 2);
+
+  // Never log note content or find/anchor text
+  for (const line of diagLines) {
+    assert.ok(!line.includes('SECRET_NOTE_TOKEN'));
+    assert.ok(!line.includes('acceleration in classical mechanics'));
+    assert.ok(!line.includes('SECRET_MISSING_LINE_1'));
+    assert.ok(!line.includes('\\lambda'));
+  }
+
+  const diagOverlap = JSON.parse(diagLines[0]) as EditNoteNotFoundDiagnostic;
+  assert.equal(diagOverlap.action, 'replace_text');
+  assert.equal(diagOverlap.findLength, 'acceleration in classical mechanics'.length);
+  assert.equal(diagOverlap.hasNewline, false);
+  assert.equal(diagOverlap.hasDollarOrBackslash, false);
+  assert.equal(diagOverlap.foundInOriginal, true);
+  assert.equal(diagOverlap.scope, 'note');
+  assert.equal(diagOverlap.reason, TARGET_NOT_FOUND_DROP_REASON);
+
+  const diagMissing = JSON.parse(diagLines[1]) as EditNoteNotFoundDiagnostic;
+  assert.equal(diagMissing.action, 'insert_after');
+  assert.equal(diagMissing.findLength, 'SECRET_MISSING_LINE_1\n$\\lambda = 0$'.length);
+  assert.equal(diagMissing.hasNewline, true);
+  assert.equal(diagMissing.hasDollarOrBackslash, true);
+  assert.equal(diagMissing.foundInOriginal, false);
+  assert.equal(diagMissing.scope, 'note');
+  assert.equal(diagMissing.reason, TARGET_NOT_FOUND_DROP_REASON);
+});
+
+test('shapeDroppedEditDetail: never exposes find/anchor text and applies existing char caps', () => {
+  const limits = AI_LIMITS_CONFIG.editNote;
+
+  // replace_text: strips find, caps note and replace
+  const shapedReplace = shapeDroppedEditDetail(
+    {
+      type: 'replace_text',
+      find: 'SENSITIVE_FIND_TEXT_MUST_NEVER_LEAK',
+      replace: 'R'.repeat(limits.maxReplaceChars + 250),
+      note: 'N'.repeat(limits.maxNoteChars + 50),
+    },
+    TARGET_NOT_FOUND_DROP_REASON
+  );
+  assert.ok(shapedReplace);
+  if (!shapedReplace) return;
+  assert.equal(shapedReplace.type, 'replace_text');
+  assert.equal(shapedReplace.text.length, limits.maxReplaceChars);
+  assert.equal(shapedReplace.note?.length, limits.maxNoteChars);
+  assert.equal(shapedReplace.reason, TARGET_NOT_FOUND_DROP_REASON);
+  assert.equal('find' in shapedReplace, false);
+  assert.equal('anchor' in shapedReplace, false);
+  assert.ok(!JSON.stringify(shapedReplace).includes('SENSITIVE_FIND_TEXT_MUST_NEVER_LEAK'));
+
+  // insert_after: strips anchor, caps text
+  const shapedInsert = shapeDroppedEditDetail(
+    {
+      type: 'insert_after',
+      anchor: 'SENSITIVE_ANCHOR_TEXT',
+      text: 'I'.repeat(limits.maxInsertChars + 100),
+      note: 'Add derivation',
+    },
+    TARGET_NOT_FOUND_DROP_REASON
+  );
+  assert.ok(shapedInsert);
+  if (!shapedInsert) return;
+  assert.equal(shapedInsert.type, 'insert_after');
+  assert.equal(shapedInsert.text.length, limits.maxInsertChars);
+  assert.equal(shapedInsert.note, 'Add derivation');
+  assert.equal('anchor' in shapedInsert, false);
+  assert.equal('find' in shapedInsert, false);
+  assert.ok(!JSON.stringify(shapedInsert).includes('SENSITIVE_ANCHOR_TEXT'));
+
+  // Unsupported action or empty insert returns null
+  assert.equal(shapeDroppedEditDetail({ type: 'delete_note', text: 'x' }, 'unsupported'), null);
+  assert.equal(shapeDroppedEditDetail({ type: 'insert_after', anchor: 'a', text: '   ' }, 'invalid'), null);
+  assert.equal(shapeDroppedEditDetail(null, 'invalid'), null);
+});
+
+test('repair-merge logic: repaired edit validates, prompt omits failed find, and non-not_found drops stay intact', async () => {
+  const body = makeEditRequestBody({
+    note: {
+      id: 'doc-repair-1',
+      title: 'Mechanics',
+      content: [
+        '# Mechanics',
+        '',
+        'Force equals mass times acceleration in classical mechanics.',
+        '',
+        'Velocity is the derivative of position.',
+      ].join('\n'),
+    },
+  });
+  const prep = prepareAiChatRequest(body);
+  assert.equal(prep.ok, true);
+  if (!prep.ok) return;
+
+  // Pass 1: Edit 1 valid, Edit 2 fails not_found (bad quote), Edit 3 fails validator (unclosed fence)
+  const pass1Raw = JSON.stringify({
+    message: 'Applied updates.',
+    edits: [
+      {
+        type: 'replace_text',
+        find: 'mass times acceleration',
+        replace: '$m a$',
+        note: 'Use formula',
+      },
+      {
+        type: 'replace_text',
+        find: 'BAD_FIND_THAT_SHOULD_NOT_BE_SENT_TO_REPAIR',
+        replace: 'Velocity $v = dx/dt$ is the derivative of position.',
+        note: 'Add velocity formula',
+      },
+      {
+        type: 'append',
+        text: '```python\nprint("unclosed")',
+        note: 'Broken code block',
+      },
+    ],
+  });
+
+  const pass1 = parseAndValidateEditNoteOutput(pass1Raw, prep.value.editContext!, {
+    logDiagnostic: () => {},
+  });
+  assert.equal(pass1.ok, true);
+  if (!pass1.ok) return;
+  assert.equal(pass1.edits.length, 1);
+  assert.equal(pass1.dropped, 2);
+  assert.equal(pass1.notFoundDrops.length, 1);
+
+  // Verify repair prompt carries post-Pass-1 content + failed edit intent, NEVER failed find or validator-rejected edit
+  const repairReq = buildEditNoteRepairRequest({
+    prepared: prep.value,
+    currentContentAfterValidEdits: pass1.simulatedContent,
+    failedEdits: pass1.notFoundDrops,
+  });
+  const repairPromptText = repairReq.contents[0].parts
+    .map((p) => ('text' in p ? p.text : ''))
+    .join('\n');
+  assert.ok(repairPromptText.includes('Force equals $m a$ in classical mechanics.'));
+  assert.ok(repairPromptText.includes('Add velocity formula'));
+  assert.ok(repairPromptText.includes('Velocity $v = dx/dt$ is the derivative of position.'));
+  assert.ok(!repairPromptText.includes('BAD_FIND_THAT_SHOULD_NOT_BE_SENT_TO_REPAIR'));
+  assert.ok(!repairPromptText.includes('Broken code block'));
+
+  // Run repair pass where model returns a valid repaired edit
+  let repairCalls = 0;
+  const repairedRes = await runEditNoteRepairPass({
+    prepared: prep.value,
+    pass1,
+    firstCallElapsedMs: 2_000,
+    requestTimeoutMs: 60_000,
+    isClientClosed: () => false,
+    logDiagnostic: () => {},
+    runRepairCall: async () => {
+      repairCalls += 1;
+      return {
+        rawText: JSON.stringify({
+          edits: [
+            {
+              type: 'replace_text',
+              find: 'Velocity is the derivative of position.',
+              replace: 'Velocity $v = dx/dt$ is the derivative of position.',
+              note: 'Add velocity formula',
+            },
+          ],
+        }),
+        timedOut: false,
+        lastErr: null,
+      };
+    },
+  });
+
+  assert.equal(repairCalls, 1);
+  assert.equal(repairedRes.repaired, true);
+  assert.equal(repairedRes.repairedCount, 1);
+  assert.equal(repairedRes.validation.edits.length, 2);
+  assert.equal(repairedRes.validation.dropped, 1);
+  assert.equal(repairedRes.validation.notFoundDrops.length, 0);
+  // The validator-rejected append remains in droppedDetails for manual copy (without find)
+  assert.equal(repairedRes.validation.droppedDetails.length, 1);
+  assert.equal(repairedRes.validation.droppedDetails[0].type, 'append');
+  assert.match(repairedRes.validation.droppedDetails[0].reason, /unclosed code fence/i);
+});
+
+test('repair-merge logic: repaired edit still invalid leaves Pass 1 untouched with droppedDetails preserved', async () => {
+  const body = makeEditRequestBody({
+    note: {
+      id: 'doc-repair-2',
+      title: 'Notes',
+      content: 'Line A is unique.\n\nLine B is unique.',
+    },
+  });
+  const prep = prepareAiChatRequest(body);
+  assert.equal(prep.ok, true);
+  if (!prep.ok) return;
+
+  const pass1 = parseAndValidateEditNoteOutput(
+    JSON.stringify({
+      edits: [
+        { type: 'replace_text', find: 'Line A is unique.', replace: 'Line A updated.' },
+        {
+          type: 'replace_text',
+          find: 'Still missing quote',
+          replace: 'Intended replacement for B.',
+          note: 'Fix B',
+        },
+      ],
+    }),
+    prep.value.editContext!,
+    { logDiagnostic: () => {} }
+  );
+  assert.equal(pass1.ok, true);
+  if (!pass1.ok) return;
+
+  const res = await runEditNoteRepairPass({
+    prepared: prep.value,
+    pass1,
+    firstCallElapsedMs: 1_500,
+    requestTimeoutMs: 60_000,
+    isClientClosed: () => false,
+    logDiagnostic: () => {},
+    runRepairCall: async () => ({
+      rawText: JSON.stringify({
+        edits: [
+          // Repair attempt is STILL not found
+          {
+            type: 'replace_text',
+            find: 'Another bad quote',
+            replace: 'Intended replacement for B.',
+            note: 'Fix B',
+          },
+        ],
+      }),
+      timedOut: false,
+      lastErr: null,
+    }),
+  });
+
+  assert.equal(res.repaired, true);
+  assert.equal(res.repairedCount, 0);
+  assert.deepEqual(res.validation, pass1);
+  assert.equal(res.validation.edits.length, 1);
+  assert.equal(res.validation.dropped, 1);
+  assert.equal(res.validation.droppedDetails.length, 1);
+  assert.equal(res.validation.droppedDetails[0].text, 'Intended replacement for B.');
+  assert.equal('find' in res.validation.droppedDetails[0], false);
+});
+
+test('repair-merge logic: repair call throwing or timing out leaves original Pass 1 result untouched (never turns success into error)', async () => {
+  const body = makeEditRequestBody({
+    note: {
+      id: 'doc-repair-3',
+      title: 'Notes',
+      content: 'Paragraph one.\n\nParagraph two.',
+    },
+  });
+  const prep = prepareAiChatRequest(body);
+  assert.equal(prep.ok, true);
+  if (!prep.ok) return;
+
+  const pass1 = parseAndValidateEditNoteOutput(
+    JSON.stringify({
+      edits: [
+        { type: 'replace_text', find: 'Paragraph one.', replace: 'Paragraph 1.' },
+        { type: 'replace_text', find: 'Nonexistent quote', replace: 'Paragraph 2.' },
+      ],
+    }),
+    prep.value.editContext!,
+    { logDiagnostic: () => {} }
+  );
+  assert.equal(pass1.ok, true);
+  if (!pass1.ok) return;
+
+  // 1) runRepairCall throws synchronously/rejects -> Pass 1 untouched
+  const thrownRes = await runEditNoteRepairPass({
+    prepared: prep.value,
+    pass1,
+    firstCallElapsedMs: 1_000,
+    requestTimeoutMs: 60_000,
+    isClientClosed: () => false,
+    logDiagnostic: () => {},
+    runRepairCall: async () => {
+      throw new Error('503 upstream failure during repair');
+    },
+  });
+  assert.equal(thrownRes.repaired, true);
+  assert.equal(thrownRes.repairedCount, 0);
+  assert.deepEqual(thrownRes.validation, pass1);
+
+  // 2) Timeout guard: skipped when first call used > half of requestTimeoutMs
+  let repairCalledAfterSlowPass1 = false;
+  const skippedSlow = await runEditNoteRepairPass({
+    prepared: prep.value,
+    pass1,
+    firstCallElapsedMs: 30_001,
+    requestTimeoutMs: 60_000,
+    isClientClosed: () => false,
+    logDiagnostic: () => {},
+    runRepairCall: async () => {
+      repairCalledAfterSlowPass1 = true;
+      return { rawText: '{"edits":[]}', timedOut: false, lastErr: null };
+    },
+  });
+  assert.equal(repairCalledAfterSlowPass1, false);
+  assert.equal(skippedSlow.repaired, false);
+  assert.deepEqual(skippedSlow.validation, pass1);
+
+  // 3) Guard: NOT triggered when drops are only multiple-match or validator rejections
+  const nonNotFoundPass1 = parseAndValidateEditNoteOutput(
+    JSON.stringify({
+      edits: [
+        { type: 'replace_text', find: 'Paragraph', replace: 'Section' }, // multiple_matches
+        { type: 'append', text: '$$\nx + y' }, // validator rejection
+      ],
+    }),
+    prep.value.editContext!,
+    { logDiagnostic: () => {} }
+  );
+  assert.equal(nonNotFoundPass1.ok, true);
+  if (nonNotFoundPass1.ok) {
+    assert.equal(nonNotFoundPass1.notFoundDrops.length, 0);
+    assert.equal(
+      shouldRunEditNoteRepairPass({
+        validation: nonNotFoundPass1,
+        firstCallElapsedMs: 500,
+        requestTimeoutMs: 60_000,
+      }),
+      false
+    );
+  }
+
+  // 4) Pure mergeEditNoteRepairResult ignores null/failed repair outcomes
+  assert.deepEqual(mergeEditNoteRepairResult(pass1, null), pass1);
+  assert.deepEqual(mergeEditNoteRepairResult(pass1, { ok: false, reason: 'invalid_json' }), pass1);
+});
+
+test('executeEditNoteLifecycle runs repair pass with no extra credit charge and avoids refund when repair recovers edits', async () => {
+  let reserveCalls = 0;
+  let refundCalls = 0;
+  let modelCalls = 0;
+
+  const result = await executeEditNoteLifecycle({
+    uid: 'u-repair-lifecycle',
+    body: makeEditRequestBody(),
+    reserveCredits: async (_uid, cost): Promise<ReserveCreditsResult> => {
+      reserveCalls += 1;
+      return { ok: true, reservation: makeReservation(cost) };
+    },
+    refundCredits: async () => {
+      refundCalls += 1;
+    },
+    runModelJson: async () => {
+      modelCalls += 1;
+      if (modelCalls === 1) {
+        // First pass has 0 valid edits (1 not_found)
+        return {
+          rawText: JSON.stringify({
+            edits: [
+              {
+                type: 'replace_text',
+                find: 'slightly misquoted eigenvector line',
+                replace: 'An eigenvector satisfies $A v = \\lambda v$ for $v \\neq 0$.',
+                note: 'Clarify nonzero eigenvector',
+              },
+            ],
+          }),
+          timedOut: false,
+          lastErr: null,
+        };
+      }
+      // Second call (repair pass) copies find verbatim
+      return {
+        rawText: JSON.stringify({
+          edits: [
+            {
+              type: 'replace_text',
+              find: 'An eigenvector satisfies $A v = \\lambda v$.',
+              replace: 'An eigenvector satisfies $A v = \\lambda v$ for $v \\neq 0$.',
+              note: 'Clarify nonzero eigenvector',
+            },
+          ],
+        }),
+        timedOut: false,
+        lastErr: null,
+      };
+    },
+    isClientClosed: () => false,
+    logDiagnostic: () => {},
+  });
+
+  assert.equal(result.stage, 'completed');
+  if (result.stage !== 'completed') return;
+  assert.equal(reserveCalls, 1);
+  assert.equal(modelCalls, 2);
+  assert.equal(result.repaired, true);
+  assert.equal(result.refunded, false);
+  assert.equal(refundCalls, 0);
+  assert.equal(result.validation?.ok, true);
+  if (result.validation?.ok) {
+    assert.equal(result.validation.edits.length, 1);
+    assert.equal(result.validation.dropped, 0);
+    assert.equal(result.validation.droppedDetails.length, 0);
+  }
+});
+
 
 
 

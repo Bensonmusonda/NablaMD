@@ -54,12 +54,15 @@ import {
   subscribeUserAiChats,
 } from '../lib/aiChats';
 import {
+  ALLOWED_EDIT_ACTION_TYPES,
   buildEditTurnSummaryText,
   decideRollbackAction,
   formatAppliedEditsNotice,
   resolvePinnedSelectionRange,
   ROLLBACK_CHANGED_CONFIRM_MESSAGE,
+  type AiEditActionType,
   type AiNoteEdit,
+  type DroppedEditDetail,
   type TextRange,
 } from '../lib/aiEdits';
 import { downscaleImageForVision } from '../lib/imageDownscale';
@@ -1507,6 +1510,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               edits?: AiNoteEdit[];
               dropped?: number;
               dropReasons?: string[];
+              droppedDetails?: unknown[];
               refunded?: boolean;
               title?: string;
               message?: string;
@@ -1534,6 +1538,33 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     (r): r is string => typeof r === 'string' && r.trim().length > 0
                   )
                 : [];
+              const droppedDetails: DroppedEditDetail[] = Array.isArray(evt.droppedDetails)
+                ? evt.droppedDetails
+                    .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+                    .map((d): DroppedEditDetail | null => {
+                      const actionType = d.type;
+                      if (
+                        typeof actionType !== 'string' ||
+                        !(ALLOWED_EDIT_ACTION_TYPES as readonly string[]).includes(actionType)
+                      ) {
+                        return null;
+                      }
+                      const intendedText = typeof d.text === 'string' ? d.text : '';
+                      const noteText =
+                        typeof d.note === 'string' && d.note.trim().length > 0
+                          ? d.note.trim()
+                          : undefined;
+                      const reasonText = typeof d.reason === 'string' ? d.reason.trim() : '';
+                      if (intendedText.length === 0 && !noteText) return null;
+                      return {
+                        type: actionType as AiEditActionType,
+                        ...(noteText ? { note: noteText } : {}),
+                        text: intendedText,
+                        reason: reasonText,
+                      };
+                    })
+                    .filter((d): d is DroppedEditDetail => d !== null)
+                : [];
               const modelMessageText = typeof evt.message === 'string' ? evt.message : undefined;
               editTurnSummaryText = buildEditTurnSummaryText({
                 message: modelMessageText,
@@ -1548,6 +1579,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 edits: editsList,
                 dropped: droppedCount,
                 ...(dropReasons.length > 0 ? { dropReasons } : {}),
+                ...(droppedDetails.length > 0 ? { droppedDetails } : {}),
                 message: modelMessageText,
                 refunded: Boolean(evt.refunded),
                 statuses: editsList.map(() => 'pending'),
@@ -2861,6 +2893,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                       onRejectEdit={(editIdx) => handleRejectSingleEdit(msg.id, editIdx)}
                       onAcceptAll={() => void handleAcceptAllEdits(msg.id)}
                       onRejectAll={() => handleRejectAllEdits(msg.id)}
+                      onCopyDroppedText={() => showToast('Copied edit text')}
                     />
                   ) : hasText ? (
                     <div

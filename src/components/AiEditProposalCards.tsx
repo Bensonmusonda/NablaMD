@@ -1,10 +1,11 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
   ArrowUpToLine,
   Check,
   CheckCheck,
+  Copy,
   FilePlus,
   Replace,
   RotateCcw,
@@ -13,7 +14,10 @@ import {
 import {
   computeInlineDiff,
   NOTE_CHANGED_ERROR_MESSAGE,
+  TARGET_NOT_FOUND_DROP_REASON,
+  type AiEditActionType,
   type AiNoteEdit,
+  type DroppedEditDetail,
   type TextRange,
 } from '../lib/aiEdits';
 
@@ -27,6 +31,7 @@ export interface EditProposalBatchState {
   edits: AiNoteEdit[];
   dropped: number;
   dropReasons?: string[];
+  droppedDetails?: DroppedEditDetail[];
   message?: string;
   refunded?: boolean;
   statuses: EditCardStatus[];
@@ -46,6 +51,7 @@ interface AiEditProposalCardsProps {
   onRejectEdit: (index: number) => void;
   onAcceptAll: () => void;
   onRejectAll: () => void;
+  onCopyDroppedText?: (text: string) => void;
 }
 
 function ActionBadge({ edit, scope }: { edit: AiNoteEdit; scope: 'note' | 'selection' }) {
@@ -81,6 +87,95 @@ function ActionBadge({ edit, scope }: { edit: AiNoteEdit; scope: 'note' | 'selec
     </span>
   );
 }
+
+function DroppedActionBadge({
+  type,
+  scope,
+}: {
+  type: AiEditActionType;
+  scope: 'note' | 'selection';
+}) {
+  if (type === 'replace_text') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+        <Replace className="w-3 h-3 shrink-0" />
+        <span>Replace</span>
+      </span>
+    );
+  }
+  if (type === 'insert_after') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+        <ArrowDownToLine className="w-3 h-3 shrink-0" />
+        <span>Insert after</span>
+      </span>
+    );
+  }
+  if (type === 'insert_before') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+        <ArrowUpToLine className="w-3 h-3 shrink-0" />
+        <span>Insert before</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#525252] sepia:text-[#6E5D4B] dark:text-[#A1A1AA]">
+      <FilePlus className="w-3 h-3 shrink-0" />
+      <span>{scope === 'selection' ? 'Append to selection' : 'Append to note'}</span>
+    </span>
+  );
+}
+
+const DroppedEditCard: React.FC<{
+  detail: DroppedEditDetail;
+  scope: 'note' | 'selection';
+  copied: boolean;
+  onCopy: () => void;
+}> = ({ detail, scope, copied, onCopy }) => (
+  <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.045] dark:bg-amber-500/[0.07] p-2.5 space-y-2">
+    <div className="flex items-center justify-between gap-2 flex-wrap">
+      <div className="flex items-center gap-2 min-w-0">
+        <DroppedActionBadge type={detail.type} scope={scope} />
+        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-700 dark:text-amber-400">
+          <AlertTriangle className="w-3 h-3 shrink-0" />
+          <span>Couldn&apos;t apply</span>
+        </span>
+      </div>
+
+      {detail.text.length > 0 && (
+        <button
+          type="button"
+          onClick={onCopy}
+          className="min-h-[26px] px-2 rounded-lg bg-black/[0.05] sepia:bg-[#E4DAC6] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+        >
+          {copied ? (
+            <Check className="w-3 h-3 text-[var(--folio-accent)]" />
+          ) : (
+            <Copy className="w-3 h-3" />
+          )}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      )}
+    </div>
+
+    {detail.note && (
+      <p className="text-[11.5px] text-[#404040] sepia:text-[#4E3F30] dark:text-[#D4D4D8] leading-snug">
+        {detail.note}
+      </p>
+    )}
+
+    {detail.text.length > 0 && (
+      <div className="rounded-lg bg-black/[0.03] sepia:bg-[#E7DEC9]/65 dark:bg-white/[0.04] border border-[#E5E5E2]/80 sepia:border-[#DFD5C1]/80 dark:border-[#262A35] px-2.5 py-1.5 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-[#262626] sepia:text-[#2C2218] dark:text-[#E4E4E7]">
+        {detail.text}
+      </div>
+    )}
+
+    <p className="text-[11px] text-amber-700 dark:text-amber-400 leading-snug">
+      {detail.reason || TARGET_NOT_FOUND_DROP_REASON}
+    </p>
+  </div>
+);
 
 const ReplaceDiffView: React.FC<{ find: string; replace: string }> = ({ find, replace }) => {
   const segments = useMemo(() => computeInlineDiff(find, replace), [find, replace]);
@@ -143,7 +238,9 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
   onRejectEdit,
   onAcceptAll,
   onRejectAll,
+  onCopyDroppedText,
 }) => {
+  const [copiedDroppedIdx, setCopiedDroppedIdx] = useState<number | null>(null);
   const isDifferentNote = proposal.docId !== activeDocId;
   const isInactive = isDifferentNote || proposal.superseded || Boolean(proposal.rolledBack);
 
@@ -151,6 +248,18 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
   const acceptedCount = proposal.statuses.filter((s) => s === 'accepted').length;
   const rejectedCount = proposal.statuses.filter((s) => s === 'rejected').length;
   const rolledBackCount = proposal.statuses.filter((s) => s === 'rolled-back').length;
+
+  const droppedDetails = proposal.droppedDetails ?? [];
+  const remainingUnshownDrops = Math.max(0, proposal.dropped - droppedDetails.length);
+
+  const handleCopyDropped = (idx: number, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    onCopyDroppedText?.(text);
+    setCopiedDroppedIdx(idx);
+    window.setTimeout(() => {
+      setCopiedDroppedIdx((cur) => (cur === idx ? null : cur));
+    }, 1500);
+  };
 
   const uniqueDropReasons = Array.from(
     new Set(
@@ -160,18 +269,31 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
     )
   );
   const droppedNotice =
-    proposal.dropped > 0
+    remainingUnshownDrops > 0
       ? uniqueDropReasons.length > 0
-        ? `${proposal.dropped} ${proposal.dropped === 1 ? 'edit' : 'edits'} skipped: ${uniqueDropReasons.join('; ')}`
-        : `${proposal.dropped} ${proposal.dropped === 1 ? 'edit' : 'edits'} couldn't be applied`
+        ? `${remainingUnshownDrops} ${remainingUnshownDrops === 1 ? 'edit' : 'edits'} skipped: ${uniqueDropReasons.join('; ')}`
+        : `${remainingUnshownDrops} ${remainingUnshownDrops === 1 ? 'edit' : 'edits'} couldn't be applied`
       : null;
 
   if (proposal.edits.length === 0) {
     return (
-      <div className="space-y-1.5 text-xs">
+      <div className="space-y-2 text-xs">
         <p className="text-[#262626] sepia:text-[#2C2218] dark:text-[#E4E4E7] leading-relaxed">
           {proposal.message || 'No edits proposed for this request.'}
         </p>
+        {droppedDetails.length > 0 && (
+          <div className="space-y-2">
+            {droppedDetails.map((detail, idx) => (
+              <DroppedEditCard
+                key={idx}
+                detail={detail}
+                scope={proposal.scope}
+                copied={copiedDroppedIdx === idx}
+                onCopy={() => handleCopyDropped(idx, detail.text)}
+              />
+            ))}
+          </div>
+        )}
         {droppedNotice && (
           <p className="text-[11px] text-amber-700 dark:text-amber-400">{droppedNotice}</p>
         )}
@@ -373,6 +495,20 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
           );
         })}
       </div>
+
+      {droppedDetails.length > 0 && (
+        <div className="space-y-2">
+          {droppedDetails.map((detail, idx) => (
+            <DroppedEditCard
+              key={idx}
+              detail={detail}
+              scope={proposal.scope}
+              copied={copiedDroppedIdx === idx}
+              onCopy={() => handleCopyDropped(idx, detail.text)}
+            />
+          ))}
+        </div>
+      )}
 
       {droppedNotice && (
         <div className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-400">

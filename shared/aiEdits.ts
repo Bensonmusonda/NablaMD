@@ -47,10 +47,18 @@ export interface TextRange {
   end: number;
 }
 
+export interface DroppedEditDetail {
+  type: AiEditActionType;
+  note?: string;
+  text: string;
+  reason: string;
+}
+
 export interface AiEditProposalPayload {
   edits: AiNoteEdit[];
   dropped: number;
   dropReasons?: string[];
+  droppedDetails?: DroppedEditDetail[];
   message?: string;
   refunded?: boolean;
 }
