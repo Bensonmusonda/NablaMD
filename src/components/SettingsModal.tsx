@@ -11,6 +11,7 @@ import {
   FileCode2,
   FileText,
   FolderOpen,
+  Info,
   Layers,
   LogIn,
   LogOut,
@@ -54,8 +55,9 @@ import {
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { InlineMarkdownRenderer } from './InlineMarkdownRenderer';
 import { PWAInstallButton } from './PWAInstallButton';
+import { SettingsAboutSection } from './SettingsAboutSection';
 
-export type SettingsSectionId = 'appearance' | 'editor' | 'plugins' | 'sync';
+export type SettingsSectionId = 'appearance' | 'editor' | 'plugins' | 'sync' | 'about';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -70,7 +72,7 @@ interface SettingsSectionConfig {
   id: SettingsSectionId;
   label: string;
   subtitle: string;
-  group: 'Workspace' | 'Extensions' | 'Account';
+  group: 'Workspace' | 'Extensions' | 'Account' | 'App';
   keywords: string[];
   Icon: React.FC<{ className?: string }>;
 }
@@ -143,12 +145,36 @@ const SETTINGS_SECTIONS: SettingsSectionConfig[] = [
     ],
     Icon: Cloud,
   },
+  {
+    id: 'about',
+    label: 'About',
+    subtitle: 'App overview, version, and creator links',
+    group: 'App',
+    keywords: [
+      'about',
+      'version',
+      'nablamd',
+      'info',
+      'overview',
+      'creator',
+      'author',
+      'portfolio',
+      'links',
+      'social',
+      'github',
+      'linkedin',
+      'email',
+      'contact',
+    ],
+    Icon: Info,
+  },
 ];
 
 const SETTINGS_GROUPS: Array<SettingsSectionConfig['group']> = [
   'Workspace',
   'Extensions',
   'Account',
+  'App',
 ];
 
 const PRESET_RECIPES: Array<{
@@ -1795,6 +1821,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </SettingSectionBlock>
               </>
             )}
+
+            {section === 'about' && <SettingsAboutSection />}
           </div>
         </div>
       </div>
