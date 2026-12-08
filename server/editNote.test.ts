@@ -21,12 +21,16 @@ import { AI_LIMITS_CONFIG } from './aiLimits.ts';
 import type { CreditReservation, ReserveCreditsResult } from './aiQuota.ts';
 import {
   applyEditToText,
+  buildEditTurnSummaryText,
   computeInlineDiff,
+  decideRollbackAction,
   findTargetOnce,
+  formatAppliedEditsNotice,
   MULTIPLE_MATCHES_ERROR_MESSAGE,
   NOTE_CHANGED_ERROR_MESSAGE,
   OUTSIDE_SELECTION_ERROR_MESSAGE,
   parseMarkdownBlockSpans,
+  ROLLBACK_CHANGED_CONFIRM_MESSAGE,
   TARGET_NOT_FOUND_DROP_REASON,
   validateEditResult,
   type AiNoteEdit,
@@ -2219,6 +2223,121 @@ test('validateEditResult: accepts valid single-# inline tags at line start while
     assert.match(parsed.dropReasons[0] || '', /heading must have a space after #/i);
   }
 });
+
+// ============================================================================
+// Edit-mode text-only persistence summary & per-response rollback decisions
+// ============================================================================
+
+test('buildEditTurnSummaryText: uses model message when present, otherwise formats Proposed N edit(s) and skipped count', () => {
+  // Message present (trimmed, returned verbatim without leaking edit payloads)
+  assert.equal(
+    buildEditTurnSummaryText({
+      message: '  Tightened the introduction and fixed two typos.  ',
+      validEditCount: 3,
+      droppedCount: 0,
+    }),
+    'Tightened the introduction and fixed two typos.'
+  );
+
+  // Message present even when some edits were dropped -> still uses model message
+  assert.equal(
+    buildEditTurnSummaryText({
+      message: 'Updated section 2.',
+      validEditCount: 1,
+      droppedCount: 2,
+    }),
+    'Updated section 2.'
+  );
+
+  // Message absent / empty / whitespace-only -> singular vs plural without dropped edits
+  assert.equal(
+    buildEditTurnSummaryText({ message: undefined, validEditCount: 1, droppedCount: 0 }),
+    'Proposed 1 edit.'
+  );
+  assert.equal(
+    buildEditTurnSummaryText({ message: '', validEditCount: 2, droppedCount: 0 }),
+    'Proposed 2 edits.'
+  );
+  assert.equal(
+    buildEditTurnSummaryText({ message: '   \n\t ', validEditCount: 0 }),
+    'Proposed 0 edits.'
+  );
+
+  // Message absent with dropped edits -> appends " M skipped."
+  assert.equal(
+    buildEditTurnSummaryText({ message: null, validEditCount: 2, droppedCount: 1 }),
+    'Proposed 2 edits. 1 skipped.'
+  );
+  assert.equal(
+    buildEditTurnSummaryText({ message: '', validEditCount: 1, droppedCount: 3 }),
+    'Proposed 1 edit. 3 skipped.'
+  );
+  assert.equal(
+    buildEditTurnSummaryText({ message: undefined, validEditCount: 0, droppedCount: 2 }),
+    'Proposed 0 edits. 2 skipped.'
+  );
+});
+
+test('formatAppliedEditsNotice: formats singular and plural applied edit counts', () => {
+  assert.equal(formatAppliedEditsNotice(1), 'Applied 1 edit');
+  assert.equal(formatAppliedEditsNotice(2), 'Applied 2 edits');
+  assert.equal(formatAppliedEditsNotice(5), 'Applied 5 edits');
+});
+
+test('decideRollbackAction: handles unchanged content, changed content, missing note, and chat/photo direct rollback', () => {
+  // Note missing -> missing_note
+  assert.equal(
+    decideRollbackAction({
+      noteExists: false,
+      currentContent: undefined,
+      expectedAfterContent: '# Title\nUpdated',
+    }),
+    'missing_note'
+  );
+  assert.equal(
+    decideRollbackAction({
+      noteExists: true,
+      currentContent: null,
+      expectedAfterContent: '# Title\nUpdated',
+    }),
+    'missing_note'
+  );
+
+  // Content unchanged since last accepted edit -> direct rollback (no confirm needed)
+  assert.equal(
+    decideRollbackAction({
+      noteExists: true,
+      currentContent: '# Title\nUpdated body',
+      expectedAfterContent: '# Title\nUpdated body',
+    }),
+    'direct'
+  );
+
+  // Content changed after accepted edits -> confirm_and_snapshot
+  assert.equal(
+    decideRollbackAction({
+      noteExists: true,
+      currentContent: '# Title\nUpdated body\nUser added a new paragraph.',
+      expectedAfterContent: '# Title\nUpdated body',
+    }),
+    'confirm_and_snapshot'
+  );
+  assert.equal(
+    ROLLBACK_CHANGED_CONFIRM_MESSAGE,
+    'The note changed after these edits. Rolling back will discard those changes too.'
+  );
+
+  // Chat / photo / reloaded turn (expectedAfterContent undefined) -> direct rollback as before
+  assert.equal(
+    decideRollbackAction({
+      noteExists: true,
+      currentContent: '# Title\nAnything',
+      expectedAfterContent: undefined,
+    }),
+    'direct'
+  );
+});
+
 
 
 

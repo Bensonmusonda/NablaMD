@@ -269,7 +269,9 @@ function FolioWorkspaceShell() {
       targetDocId: string,
       edit: AiNoteEdit,
       allowedRange?: TextRange
-    ): { ok: true; nextAllowedRange?: TextRange } | { ok: false; message: string } => {
+    ):
+      | { ok: true; nextAllowedRange?: TextRange; beforeContent: string; afterContent: string }
+      | { ok: false; message: string } => {
       const currentDoc = activeDocRef.current;
       if (!currentDoc || currentDoc.id !== targetDocId) {
         return { ok: false, message: NOTE_CHANGED_ERROR_MESSAGE };
@@ -278,12 +280,13 @@ function FolioWorkspaceShell() {
         return { ok: false, message: 'Switch out of Read mode to apply edits' };
       }
 
-      const result = applyEditToText(currentDoc.content, edit, allowedRange);
+      const beforeContent = currentDoc.content;
+      const result = applyEditToText(beforeContent, edit, allowedRange);
       if (!result.ok) {
         return { ok: false, message: result.message };
       }
 
-      const structural = validateEditResult(currentDoc.content, edit, result, allowedRange);
+      const structural = validateEditResult(beforeContent, edit, result, allowedRange);
       if (!structural.ok) {
         return { ok: false, message: structural.reason };
       }
@@ -300,7 +303,12 @@ function FolioWorkspaceShell() {
         return { ok: false, message: NOTE_CHANGED_ERROR_MESSAGE };
       }
 
-      return { ok: true, nextAllowedRange: result.nextAllowedRange };
+      return {
+        ok: true,
+        nextAllowedRange: result.nextAllowedRange,
+        beforeContent,
+        afterContent: result.content,
+      };
     },
     []
   );

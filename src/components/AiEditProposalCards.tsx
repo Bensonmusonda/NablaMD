@@ -7,6 +7,7 @@ import {
   CheckCheck,
   FilePlus,
   Replace,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import {
@@ -16,7 +17,7 @@ import {
   type TextRange,
 } from '../lib/aiEdits';
 
-export type EditCardStatus = 'pending' | 'accepted' | 'rejected' | 'stale';
+export type EditCardStatus = 'pending' | 'accepted' | 'rejected' | 'stale' | 'rolled-back';
 
 export interface EditProposalBatchState {
   docId: string;
@@ -33,6 +34,7 @@ export interface EditProposalBatchState {
   snapshotTaken: boolean;
   snapshotWarning?: string;
   superseded: boolean;
+  rolledBack?: boolean;
 }
 
 interface AiEditProposalCardsProps {
@@ -143,11 +145,12 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
   onRejectAll,
 }) => {
   const isDifferentNote = proposal.docId !== activeDocId;
-  const isInactive = isDifferentNote || proposal.superseded;
+  const isInactive = isDifferentNote || proposal.superseded || Boolean(proposal.rolledBack);
 
   const pendingCount = proposal.statuses.filter((s) => s === 'pending').length;
   const acceptedCount = proposal.statuses.filter((s) => s === 'accepted').length;
   const rejectedCount = proposal.statuses.filter((s) => s === 'rejected').length;
+  const rolledBackCount = proposal.statuses.filter((s) => s === 'rolled-back').length;
 
   const uniqueDropReasons = Array.from(
     new Set(
@@ -190,7 +193,11 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
             {proposal.edits.length} proposed {proposal.edits.length === 1 ? 'edit' : 'edits'}
             {proposal.scope === 'selection' ? ' · selection' : ''}
           </div>
-          {isDifferentNote ? (
+          {proposal.rolledBack ? (
+            <div className="text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF] tabular-nums">
+              {rolledBackCount > 0 ? `${rolledBackCount} rolled back` : 'Rolled back'}
+            </div>
+          ) : isDifferentNote ? (
             <div className="text-[11px] text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
               Inactive — proposed for &ldquo;{proposal.docTitle}&rdquo;
             </div>
@@ -261,11 +268,13 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
               className={`rounded-xl border p-2.5 space-y-2 transition-colors ${
                 status === 'accepted'
                   ? 'border-emerald-500/35 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.07]'
-                  : status === 'rejected'
-                    ? 'border-[#E5E5E2]/60 sepia:border-[#DFD5C1]/60 dark:border-[#262A35]/60 opacity-55'
-                    : status === 'stale'
-                      ? 'border-amber-500/40 bg-amber-500/[0.05] dark:bg-amber-500/[0.08]'
-                      : 'border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#2A2E3A] bg-[#FAFAFA] sepia:bg-[#F5EFE2]/70 dark:bg-[#161921]'
+                  : status === 'rolled-back'
+                    ? 'border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35]/70 bg-black/[0.02] dark:bg-white/[0.02] opacity-70'
+                    : status === 'rejected'
+                      ? 'border-[#E5E5E2]/60 sepia:border-[#DFD5C1]/60 dark:border-[#262A35]/60 opacity-55'
+                      : status === 'stale'
+                        ? 'border-amber-500/40 bg-amber-500/[0.05] dark:bg-amber-500/[0.08]'
+                        : 'border-[#E5E5E2] sepia:border-[#DFD5C1] dark:border-[#2A2E3A] bg-[#FAFAFA] sepia:bg-[#F5EFE2]/70 dark:bg-[#161921]'
               }`}
             >
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -275,6 +284,12 @@ export const AiEditProposalCards: React.FC<AiEditProposalCardsProps> = ({
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                     <Check className="w-3 h-3" />
                     <span>Accepted</span>
+                  </span>
+                )}
+                {status === 'rolled-back' && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#737373] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Rolled back</span>
                   </span>
                 )}
                 {status === 'rejected' && (

@@ -281,3 +281,58 @@ export function computeInlineDiff(before: string, after: string): InlineDiffSegm
 
   return coalesceSegments(segments);
 }
+
+/**
+ * Builds the text-only summary persisted to Firestore for an Edit-mode model turn.
+ * Uses the model's `message` when present; otherwise falls back to
+ * `"Proposed N edit(s)."` plus `" M skipped."` when edits were dropped.
+ * Never includes edit objects, find/replace text, note content, or drop reasons.
+ */
+export function buildEditTurnSummaryText(params: {
+  message?: string | null;
+  validEditCount: number;
+  droppedCount?: number;
+}): string {
+  const trimmedMessage = typeof params.message === 'string' ? params.message.trim() : '';
+  if (trimmedMessage) {
+    return trimmedMessage;
+  }
+  const valid = Math.max(0, Math.floor(params.validEditCount || 0));
+  const dropped = Math.max(0, Math.floor(params.droppedCount || 0));
+  const base = `Proposed ${valid} ${valid === 1 ? 'edit' : 'edits'}.`;
+  return dropped > 0 ? `${base} ${dropped} skipped.` : base;
+}
+
+export function formatAppliedEditsNotice(appliedCount: number): string {
+  const n = Math.max(0, Math.floor(appliedCount || 0));
+  return `Applied ${n} ${n === 1 ? 'edit' : 'edits'}`;
+}
+
+export const ROLLBACK_CHANGED_CONFIRM_MESSAGE =
+  'The note changed after these edits. Rolling back will discard those changes too.';
+
+export type RollbackActionDecision = 'missing_note' | 'direct' | 'confirm_and_snapshot';
+
+/**
+ * Decides how to handle a Rollback click for a response:
+ * - `'missing_note'` when the original note no longer exists
+ * - `'confirm_and_snapshot'` when we know the post-edit note content and the note has changed since
+ * - `'direct'` when the note matches the post-edit content (or no post-edit content was tracked)
+ */
+export function decideRollbackAction(params: {
+  noteExists: boolean;
+  currentContent?: string | null;
+  expectedAfterContent?: string;
+}): RollbackActionDecision {
+  if (!params.noteExists || typeof params.currentContent !== 'string') {
+    return 'missing_note';
+  }
+  if (
+    params.expectedAfterContent !== undefined &&
+    params.currentContent !== params.expectedAfterContent
+  ) {
+    return 'confirm_and_snapshot';
+  }
+  return 'direct';
+}
+

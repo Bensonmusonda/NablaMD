@@ -54,7 +54,11 @@ import {
   subscribeUserAiChats,
 } from '../lib/aiChats';
 import {
+  buildEditTurnSummaryText,
+  decideRollbackAction,
+  formatAppliedEditsNotice,
   resolvePinnedSelectionRange,
+  ROLLBACK_CHANGED_CONFIRM_MESSAGE,
   type AiNoteEdit,
   type TextRange,
 } from '../lib/aiEdits';
@@ -77,6 +81,7 @@ export type AiServerAction = 'chat' | 'photoToNote' | 'editNote';
 interface MessageRollbackState {
   docId: string;
   beforeContent: string;
+  afterContent?: string;
   label: string;
   rolledBack: boolean;
 }
@@ -156,7 +161,9 @@ interface AiAssistantPaneProps {
     docId: string,
     edit: AiNoteEdit,
     allowedRange?: TextRange
-  ) => { ok: true; nextAllowedRange?: TextRange } | { ok: false; message: string };
+  ) =>
+    | { ok: true; nextAllowedRange?: TextRange; beforeContent: string; afterContent: string }
+    | { ok: false; message: string };
 }
 
 const PANE_WIDTH_STORAGE_KEY = 'folio_ai_pane_width';
@@ -403,6 +410,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   const [unclearNavByMsgId, setUnclearNavByMsgId] = useState<Record<string, number>>({});
   const [isStreaming, setIsStreaming] = useState(false);
   const [isApplyingEdits, setIsApplyingEdits] = useState(false);
+  const [confirmRollbackMsgId, setConfirmRollbackMsgId] = useState<string | null>(null);
+  const [rollingBackMsgId, setRollingBackMsgId] = useState<string | null>(null);
   const [showActionsBar, setShowActionsBar] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -420,12 +429,27 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const activeChatIdRef = useRef<string | null>(activeChatId);
   activeChatIdRef.current = activeChatId;
+  const messageWriteQueueRef = useRef<Record<string, Promise<void>>>({});
+  const messageChatIdRef = useRef<Record<string, string>>({});
+  const editRollbackOriginRef = useRef<Record<string, { docId: string; beforeContent: string }>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const pendingPickerModeRef = useRef<AiServerAction>('chat');
   const messageBodyRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const enqueueMessageWrite = useCallback((msgId: string, task: () => Promise<void>) => {
+    const prev = messageWriteQueueRef.current[msgId] ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(task)
+      .catch((err) => {
+        console.warn('AI chat message update failed:', err);
+      });
+    messageWriteQueueRef.current[msgId] = next;
+    return next;
+  }, []);
 
   const isVerifiedUser = Boolean(user && user.emailVerified);
 
@@ -503,6 +527,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       setAttachedImages([]);
       setComposerAction('chat');
       setUnclearNavByMsgId({});
+      setConfirmRollbackMsgId(null);
+      setRollingBackMsgId(null);
+      messageWriteQueueRef.current = {};
+      messageChatIdRef.current = {};
+      editRollbackOriginRef.current = {};
     }
   }, [user?.uid]);
 
@@ -702,6 +731,11 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     setAttachedImages([]);
     setComposerAction('chat');
     setUnclearNavByMsgId({});
+    setConfirmRollbackMsgId(null);
+    setRollingBackMsgId(null);
+    messageWriteQueueRef.current = {};
+    messageChatIdRef.current = {};
+    editRollbackOriginRef.current = {};
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [stopGeneration]);
 
@@ -730,6 +764,14 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               }
             : undefined,
         }));
+        messageWriteQueueRef.current = {};
+        messageChatIdRef.current = {};
+        editRollbackOriginRef.current = {};
+        for (const m of hydrated) {
+          messageChatIdRef.current[m.id] = chat.id;
+        }
+        setConfirmRollbackMsgId(null);
+        setRollingBackMsgId(null);
         setActiveChatId(chat.id);
         setActiveChatTitle(chat.title);
         setMessages(hydrated);
@@ -1380,17 +1422,26 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         let buffer = '';
         let receivedText = '';
         let receivedEdits = false;
+        let editTurnSummaryText = '';
         let generatedTitle = '';
         let receivedError: string | null = null;
         let persistedChatId: string | null = null;
         let persistPromise: Promise<void> | null = null;
 
         const persistTurnOnce = () => {
-          // Never write to Firestore from editNote model output without explicit user accept
-          if (resolvedRequestAction === 'editNote') return;
-          if (persistPromise || !receivedText.trim() || receivedError) return;
-          const isNewChat = !activeChatId;
-          const chatId = activeChatId || makeChatEntityId('chat');
+          if (persistPromise || receivedError) return;
+          const isEditTurn = resolvedRequestAction === 'editNote';
+          // Edit-mode turns persist text-only summaries (never edit payloads, note content,
+          // find/replace text, drop reasons, or card statuses) and never touch notes/versions.
+          if (isEditTurn) {
+            if (!receivedEdits || !editTurnSummaryText.trim()) return;
+          } else if (!receivedText.trim()) {
+            return;
+          }
+
+          const currentChatId = activeChatIdRef.current || activeChatId;
+          const isNewChat = !currentChatId;
+          const chatId = currentChatId || makeChatEntityId('chat');
           const fallbackTitle = deriveChatTitleFromPrompt(
             displayPromptText,
             resolvedActionLabel,
@@ -1401,13 +1452,14 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             : activeChatTitle || fallbackTitle;
 
           persistedChatId = chatId;
+          messageChatIdRef.current[modelMsgId] = chatId;
           if (isNewChat) {
             activeChatIdRef.current = chatId;
             setActiveChatId(chatId);
             setActiveChatTitle(chatTitle);
           }
 
-          persistPromise = persistAiChatTurn(user.uid, {
+          const turnWrite = persistAiChatTurn(user.uid, {
             chatId,
             isNewChat,
             chatTitle,
@@ -1417,17 +1469,23 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
             userMessage: {
               id: userMsgId,
               text: displayPromptText,
-              actionLabel: resolvedActionLabel,
+              actionLabel: isEditTurn
+                ? resolvedActionLabel || 'Propose edits'
+                : resolvedActionLabel,
               hasImage: pendingImages.length > 0,
               seq: nextSeq,
             },
             modelMessage: {
               id: modelMsgId,
-              text: receivedText,
-              preferredApply: resolvedPreferredApply as PersistedApplyMode,
+              text: isEditTurn ? editTurnSummaryText : receivedText,
+              preferredApply: isEditTurn
+                ? ''
+                : (resolvedPreferredApply as PersistedApplyMode),
               seq: nextSeq + 1,
             },
           });
+          persistPromise = turnWrite;
+          messageWriteQueueRef.current[modelMsgId] = turnWrite;
         };
 
         const processRawEventBlock = (rawBlock: string) => {
@@ -1476,6 +1534,12 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     (r): r is string => typeof r === 'string' && r.trim().length > 0
                   )
                 : [];
+              const modelMessageText = typeof evt.message === 'string' ? evt.message : undefined;
+              editTurnSummaryText = buildEditTurnSummaryText({
+                message: modelMessageText,
+                validEditCount: editsList.length,
+                droppedCount,
+              });
               const proposalBatch: EditProposalBatchState = {
                 docId: proposalDocId,
                 docTitle: proposalDocTitle,
@@ -1484,7 +1548,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                 edits: editsList,
                 dropped: droppedCount,
                 ...(dropReasons.length > 0 ? { dropReasons } : {}),
-                message: typeof evt.message === 'string' ? evt.message : undefined,
+                message: modelMessageText,
                 refunded: Boolean(evt.refunded),
                 statuses: editsList.map(() => 'pending'),
                 cardErrors: {},
@@ -1705,15 +1769,81 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       )
     );
 
-    if (user && activeChatId && rollback) {
-      void persistMessageRollbackSnapshot(user.uid, activeChatId, msgId, {
-        appliedNotice: notice,
-        rollbackDocId: rollback.docId,
-        rollbackBefore: rollback.beforeContent,
-        rollbackLabel: notice,
+    if (user && rollback) {
+      void enqueueMessageWrite(msgId, async () => {
+        const targetChatId = messageChatIdRef.current[msgId] || activeChatIdRef.current;
+        if (!targetChatId) return;
+        await persistMessageRollbackSnapshot(user.uid, targetChatId, msgId, {
+          appliedNotice: notice,
+          rollbackDocId: rollback.docId,
+          rollbackBefore: rollback.beforeContent,
+          rollbackLabel: notice,
+        });
       });
     }
   };
+
+  const recordEditAcceptRollback = useCallback(
+    (
+      msgId: string,
+      docId: string,
+      beforeContent: string,
+      afterContent: string,
+      totalAcceptedCount: number
+    ) => {
+      const existingOrigin =
+        editRollbackOriginRef.current[msgId] ??
+        (() => {
+          const existingRb = messages.find((m) => m.id === msgId)?.rollback;
+          return existingRb
+            ? { docId: existingRb.docId, beforeContent: existingRb.beforeContent }
+            : undefined;
+        })();
+
+      const originDocId = existingOrigin ? existingOrigin.docId : docId;
+      const originBeforeContent = existingOrigin ? existingOrigin.beforeContent : beforeContent;
+      if (!editRollbackOriginRef.current[msgId]) {
+        editRollbackOriginRef.current[msgId] = {
+          docId: originDocId,
+          beforeContent: originBeforeContent,
+        };
+      }
+
+      const notice = formatAppliedEditsNotice(totalAcceptedCount);
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                appliedNotice: notice,
+                rollback: {
+                  docId: m.rollback?.docId ?? originDocId,
+                  beforeContent: m.rollback ? m.rollback.beforeContent : originBeforeContent,
+                  afterContent,
+                  label: notice,
+                  rolledBack: false,
+                },
+              }
+            : m
+        )
+      );
+
+      if (user) {
+        void enqueueMessageWrite(msgId, async () => {
+          const targetChatId = messageChatIdRef.current[msgId] || activeChatIdRef.current;
+          if (!targetChatId) return;
+          await persistMessageRollbackSnapshot(user.uid, targetChatId, msgId, {
+            appliedNotice: notice,
+            rollbackDocId: originDocId,
+            rollbackBefore: originBeforeContent,
+            rollbackLabel: notice,
+          });
+        });
+      }
+    },
+    [enqueueMessageWrite, messages, user]
+  );
 
   const handleInsertMessage = (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
@@ -1769,31 +1899,89 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     recordResponseChange(msg.id, 'Properties added', docId, beforeContent);
   };
 
-  const handleRollbackMessage = (msg: AiChatMessage) => {
-    const rb = msg.rollback;
-    if (!rb || rb.rolledBack) return;
-    const targetDoc = documents.find((d) => d.id === rb.docId);
-    if (!targetDoc) {
-      showToast('Original note no longer exists');
-      return;
-    }
-    onRollbackDocumentContent(rb.docId, rb.beforeContent);
-    const nextNotice = `Rolled back (${rb.label.toLowerCase()})`;
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.id === msg.id && m.rollback
-          ? {
-              ...m,
-              appliedNotice: nextNotice,
-              rollback: { ...m.rollback, rolledBack: true },
-            }
-          : m
-      )
-    );
-    if (user && activeChatId) {
-      void persistMessageRolledBackState(user.uid, activeChatId, msg.id, nextNotice);
-    }
-  };
+  const executeRollbackMessage = useCallback(
+    async (msg: AiChatMessage, options?: { takeSnapshotFirst?: boolean }) => {
+      const rb = msg.rollback;
+      if (!rb || rb.rolledBack) return;
+      const targetDoc = documents.find((d) => d.id === rb.docId);
+      if (!targetDoc) {
+        setConfirmRollbackMsgId((cur) => (cur === msg.id ? null : cur));
+        showToast('Original note no longer exists');
+        return;
+      }
+
+      if (options?.takeSnapshotFirst) {
+        setRollingBackMsgId(msg.id);
+        try {
+          await onSnapshotBeforeAiEdit(rb.docId);
+        } finally {
+          setRollingBackMsgId((cur) => (cur === msg.id ? null : cur));
+        }
+      }
+
+      setConfirmRollbackMsgId((cur) => (cur === msg.id ? null : cur));
+      onRollbackDocumentContent(rb.docId, rb.beforeContent);
+      const nextNotice = `Rolled back (${rb.label.toLowerCase()})`;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msg.id && m.rollback
+            ? {
+                ...m,
+                appliedNotice: nextNotice,
+                rollback: { ...m.rollback, rolledBack: true },
+                editProposal: m.editProposal
+                  ? {
+                      ...m.editProposal,
+                      rolledBack: true,
+                      statuses: m.editProposal.statuses.map((s) =>
+                        s === 'accepted' ? 'rolled-back' : s
+                      ),
+                    }
+                  : undefined,
+              }
+            : m
+        )
+      );
+      if (user) {
+        void enqueueMessageWrite(msg.id, async () => {
+          const targetChatId = messageChatIdRef.current[msg.id] || activeChatIdRef.current;
+          if (!targetChatId) return;
+          await persistMessageRolledBackState(user.uid, targetChatId, msg.id, nextNotice);
+        });
+      }
+    },
+    [
+      documents,
+      enqueueMessageWrite,
+      onRollbackDocumentContent,
+      onSnapshotBeforeAiEdit,
+      showToast,
+      user,
+    ]
+  );
+
+  const handleRollbackMessage = useCallback(
+    (msg: AiChatMessage) => {
+      const rb = msg.rollback;
+      if (!rb || rb.rolledBack) return;
+      const targetDoc = documents.find((d) => d.id === rb.docId);
+      const decision = decideRollbackAction({
+        noteExists: Boolean(targetDoc),
+        currentContent: targetDoc?.content,
+        expectedAfterContent: rb.afterContent,
+      });
+      if (decision === 'missing_note') {
+        showToast('Original note no longer exists');
+        return;
+      }
+      if (decision === 'confirm_and_snapshot') {
+        setConfirmRollbackMsgId(msg.id);
+        return;
+      }
+      void executeRollbackMessage(msg, { takeSnapshotFirst: false });
+    },
+    [documents, executeRollbackMessage, showToast]
+  );
 
   const handleCreateNoteFromMessage = async (msg: AiChatMessage) => {
     const cleaned = extractApplicableMarkdown(msg.text);
@@ -1823,6 +2011,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       if (
         !proposal ||
         proposal.superseded ||
+        proposal.rolledBack ||
         proposal.docId !== activeDocument.id ||
         proposal.statuses[editIdx] !== 'pending'
       ) {
@@ -1831,6 +2020,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
 
       const edit = proposal.edits[editIdx];
       if (!edit) return;
+
+      const priorAcceptedCount = proposal.statuses.filter((s) => s === 'accepted').length;
 
       setIsApplyingEdits(true);
       try {
@@ -1854,6 +2045,13 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               allowedRange: applyRes.nextAllowedRange ?? cur.allowedRange,
             };
           });
+          recordEditAcceptRollback(
+            msgId,
+            proposal.docId,
+            applyRes.beforeContent,
+            applyRes.afterContent,
+            priorAcceptedCount + 1
+          );
           showToast('Edit applied');
         } else {
           updateEditProposal(msgId, (cur) => {
@@ -1877,6 +2075,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       messages,
       onApplyAiEdit,
       onSnapshotBeforeAiEdit,
+      recordEditAcceptRollback,
       showToast,
       updateEditProposal,
     ]
@@ -1899,7 +2098,12 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       if (isApplyingEdits || !canModifyActiveNote || !activeDocument) return;
       const msg = messages.find((m) => m.id === msgId);
       const proposal = msg?.editProposal;
-      if (!proposal || proposal.superseded || proposal.docId !== activeDocument.id) {
+      if (
+        !proposal ||
+        proposal.superseded ||
+        proposal.rolledBack ||
+        proposal.docId !== activeDocument.id
+      ) {
         return;
       }
 
@@ -1908,6 +2112,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         if (proposal.statuses[i] === 'pending') pendingIndices.push(i);
       }
       if (pendingIndices.length === 0) return;
+
+      const priorAcceptedCount = proposal.statuses.filter((s) => s === 'accepted').length;
 
       setIsApplyingEdits(true);
       try {
@@ -1923,12 +2129,18 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
         let runningAllowedRange = proposal.allowedRange;
         let appliedCount = 0;
         let staleCount = 0;
+        let firstBeforeContent: string | undefined;
+        let lastAfterContent: string | undefined;
 
         for (const idx of pendingIndices) {
           const edit = proposal.edits[idx];
           const applyRes = onApplyAiEdit(proposal.docId, edit, runningAllowedRange);
           if (applyRes.ok) {
             appliedCount += 1;
+            if (firstBeforeContent === undefined) {
+              firstBeforeContent = applyRes.beforeContent;
+            }
+            lastAfterContent = applyRes.afterContent;
             runningAllowedRange = applyRes.nextAllowedRange ?? runningAllowedRange;
             const nextRangeSnapshot = runningAllowedRange;
             updateEditProposal(msgId, (cur) => {
@@ -1956,6 +2168,20 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
           }
         }
 
+        if (
+          appliedCount > 0 &&
+          firstBeforeContent !== undefined &&
+          lastAfterContent !== undefined
+        ) {
+          recordEditAcceptRollback(
+            msgId,
+            proposal.docId,
+            firstBeforeContent,
+            lastAfterContent,
+            priorAcceptedCount + appliedCount
+          );
+        }
+
         if (appliedCount > 0 && staleCount > 0) {
           showToast(
             `Applied ${appliedCount} ${appliedCount === 1 ? 'edit' : 'edits'} · ${staleCount} couldn't apply`
@@ -1976,6 +2202,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
       messages,
       onApplyAiEdit,
       onSnapshotBeforeAiEdit,
+      recordEditAcceptRollback,
       showToast,
       updateEditProposal,
     ]
@@ -1997,6 +2224,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
     paneView === 'chat' &&
     !isStreaming &&
     lastMessage?.role === 'model' &&
+    !lastMessage.editProposal &&
     lastMessage.text.trim().length > 0 &&
     !lastMessage.error;
 
@@ -2522,7 +2750,8 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                         </div>
                       ) : null}
 
-                      {msg.requestAction === 'editNote' ? (
+                      {msg.requestAction === 'editNote' ||
+                      msg.actionLabel?.startsWith('Propose edits') ? (
                         <div className="space-y-1">
                           <div className="flex items-center gap-1.5 text-[11px] font-medium opacity-75">
                             <PenLine className="w-3 h-3 shrink-0" />
@@ -2550,12 +2779,72 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
               const isLastModel = idx === messages.length - 1;
               const isActivelyStreamingThis = isStreaming && isLastModel;
               const hasText = msg.text.trim().length > 0;
+              const isSavedEditTurn =
+                !msg.editProposal &&
+                !msg.preferredApply &&
+                Boolean(idx > 0 && messages[idx - 1]?.actionLabel?.startsWith('Propose edits'));
               const hasYamlProperties = Boolean(extractYamlFrontmatter(msg.text));
               const unclearCount = hasText ? countUnclearMarkers(msg.text) : 0;
               const activeUnclearIdx = unclearNavByMsgId[msg.id];
               const hadSelection = Boolean(
                 msg.selectionUsed?.text.trim() && msg.selectionUsed.docId === activeDocument?.id
               );
+
+              const rollbackBarNode =
+                msg.appliedNotice || msg.rollback ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
+                      <span className="truncate">{msg.appliedNotice}</span>
+                      {msg.rollback && !msg.rollback.rolledBack && editorMode !== 'read' && (
+                        <button
+                          type="button"
+                          disabled={rollingBackMsgId === msg.id}
+                          onClick={() => handleRollbackMessage(msg)}
+                          className="inline-flex items-center gap-1 font-medium text-[var(--folio-accent-fg)] hover:underline whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Rollback</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {confirmRollbackMsgId === msg.id &&
+                      msg.rollback &&
+                      !msg.rollback.rolledBack && (
+                        <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-2.5 py-2 space-y-2 text-[11.5px] text-amber-900 dark:text-amber-200">
+                          <div className="flex items-start gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                            <p className="leading-snug">{ROLLBACK_CHANGED_CONFIRM_MESSAGE}</p>
+                          </div>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={rollingBackMsgId === msg.id}
+                              onClick={() => setConfirmRollbackMsgId(null)}
+                              className="min-h-[26px] px-2.5 rounded-lg bg-black/[0.06] dark:bg-white/[0.08] hover:bg-black/[0.1] dark:hover:bg-white/[0.14] text-[#171717] sepia:text-[#2C2218] dark:text-[#EDEDEC] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={rollingBackMsgId === msg.id}
+                              onClick={() =>
+                                void executeRollbackMessage(msg, { takeSnapshotFirst: true })
+                              }
+                              className="min-h-[26px] px-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>
+                                {rollingBackMsgId === msg.id
+                                  ? 'Saving backup…'
+                                  : 'Snapshot & rollback'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                  </div>
+                ) : null;
 
               return (
                 <div
@@ -2583,7 +2872,9 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                         markdown={msg.text}
                         inlinePlugins={inlinePlugins}
                         blockPlugins={blockPlugins}
-                        canInsert={canModifyActiveNote && !isActivelyStreamingThis}
+                        canInsert={
+                          canModifyActiveNote && !isActivelyStreamingThis && !isSavedEditTurn
+                        }
                         highlightUnclear={unclearCount > 0}
                         onWikiLinkClick={(target) => void openWikiLink(target)}
                         onInsertSnippet={(snippet) => handleInsertSnippetForMessage(msg, snippet)}
@@ -2599,7 +2890,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     </div>
                   ) : null}
 
-                  {!isActivelyStreamingThis && hasText && unclearCount > 0 && (
+                  {!isActivelyStreamingThis && hasText && !isSavedEditTurn && unclearCount > 0 && (
                     <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-2.5 py-2 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -2648,8 +2939,17 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                     </div>
                   )}
 
-                  {/* Direct Note Interaction & Per-Response Rollback Bar */}
-                  {!isActivelyStreamingThis && hasText && (
+                  {/* Per-Response Rollback Bar on Edit Proposal Cards or Reloaded Edit Summary */}
+                  {!isActivelyStreamingThis &&
+                    (msg.editProposal || isSavedEditTurn) &&
+                    rollbackBarNode && (
+                      <div className="pt-2.5 border-t border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35]/80">
+                        {rollbackBarNode}
+                      </div>
+                    )}
+
+                  {/* Direct Note Interaction & Per-Response Rollback Bar (Chat & Photo) */}
+                  {!isActivelyStreamingThis && hasText && !msg.editProposal && !isSavedEditTurn && (
                     <div className="pt-2.5 border-t border-[#E5E5E2]/70 sepia:border-[#DFD5C1]/70 dark:border-[#262A35]/80 space-y-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {canModifyActiveNote && hadSelection && (
@@ -2729,21 +3029,7 @@ export const AiAssistantPane: React.FC<AiAssistantPaneProps> = ({
                         </button>
                       </div>
 
-                      {(msg.appliedNotice || msg.rollback) && (
-                        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#525252] sepia:text-[#6E5D4B] dark:text-[#9CA3AF]">
-                          <span className="truncate">{msg.appliedNotice}</span>
-                          {msg.rollback && !msg.rollback.rolledBack && editorMode !== 'read' && (
-                            <button
-                              type="button"
-                              onClick={() => handleRollbackMessage(msg)}
-                              className="inline-flex items-center gap-1 font-medium text-[var(--folio-accent-fg)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              <span>Rollback</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
+                      {rollbackBarNode}
                     </div>
                   )}
                 </div>
